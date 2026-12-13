@@ -931,8 +931,8 @@
       return cv;
     } finally { v.removeAttribute('src'); try { v.load(); } catch (e) { /* ignore */ } URL.revokeObjectURL(url); }
   };
-  const imgSource = async (fileName) => {
-    const f = await getFile(fileName);
+  const imgSource = async (fileName, file) => {
+    const f = file || await getFile(fileName);
     if (IMAGE_EXT.test(fileName)) return decodeImage(f);
     let cover = null;
     try { cover = (await getMeta(fileName)).cover; } catch (e) { /* อ่านแท็กไม่ได้ ลองทางอื่นต่อ */ }
@@ -940,6 +940,75 @@
     if (VIDEO_EXT.test(fileName)) return grabFrame(f);
     try { return await decodeImage(f); } catch (e) { throw noCoverError(); } // นามสกุลแปลกแต่เนื้อในเป็นภาพ
   };
+  // ขนาดสูงสุด (px) ของด้านที่ยาวกว่า: ภาพทุกใบถูกย่อตามอัตราส่วนของตัวเองให้ทั้งกว้างและยาวไม่เกินค่านี้ (ไม่ขยายภาพที่เล็กกว่าอยู่แล้ว)
+  let imgMax = 0; // 0 = ไม่จำกัด
+  const imgInfo = new WeakMap(); // costume → { ow, oh, fit } ขนาดจริงของภาพต้นฉบับ และค่า imgMax ที่ใช้ปรับไว้ล่าสุด
+  const imgFit = (ow, oh, mx) => { const k = mx > 0 ? Math.min(1, mx / Math.max(ow, oh)) : 1; return { dw: ow * k, dh: oh * k }; };
+  const imgRefitOne = async (c) => { // ปรับขนาดที่แสดงของภาพที่โหลดไว้แล้ว โดยใช้ภาพที่เก็บใน asset (ไม่ต้องอ่านไฟล์ต้นทางอีก)
+    const info = imgInfo.get(c), mx = imgMax;
+    if (!info) return 'skip';
+    if (info.fit === mx) return 'same';
+    const data = c.asset && c.asset.data;
+    if (!data || !renderer || c.skinId == null) return 'skip';
+    const cv = await imgBitmapCanvas(data);
+    const { dw, dh } = imgFit(info.ow, info.oh, mx);
+    cv.reusable = false;
+    const res = Math.max(cv.width / dw, cv.height / dh); // ใช้ตัวคูณเดียว (ภาพไม่เพี้ยนสัดส่วน) และไม่ให้ด้านไหนเกินขนาดที่ตั้งแม้พิกเซลถูกปัดเศษ
+    renderer.updateBitmapSkin(c.skinId, cv, res, [cv.width / res / 2, cv.height / res / 2]);
+    info.fit = mx;
+    return 'done';
+  };
+  const imgRefitAll = async () => {
+    let done = 0, skipped = 0, n = 0;
+    for (const t of runtime.targets.filter((x) => x.isOriginal && !x.isStage)) {
+      for (const c of t.getCostumes().slice()) {
+        if (!c.name.startsWith(IMG_PREFIX)) continue;
+        try { const r = await imgRefitOne(c); if (r === 'done') done++; else if (r === 'skip') skipped++; } catch (e) { skipped++; }
+        if (++n % 20 === 0) await new Promise((r2) => setTimeout(r2, 0)); // ปล่อยเฟรมคั่น
+      }
+    }
+    return { done, skipped };
+  };
+  // ----- โหลดภาพ 2 ขั้น: "เตรียม" (อ่าน/ถอดรหัส/ย่อ/เข้ารหัส — ทำขนานกันได้) → "ใส่เข้า costume" (ทีละภาพต่อคิว) -----
+  const IMG_PAR = 3, PREP_CAP = 24 * 1024 * 1024;
+  const prepCache = new Map(); // ผลที่เตรียมไว้แล้ว (PNG ย่อขนาดแล้ว) ใช้ซ้ำเมื่อภาพกลับเข้าลิส ไม่ต้องอ่าน/ถอดรหัสใหม่ (จำกัดรวม 24 MB)
+  let prepBytes = 0;
+  const imgBitmapCanvas = async (data) => {
+    const bmp = await createImageBitmap(new Blob([data], { type: 'image/png' }));
+    const cv = document.createElement('canvas');
+    cv.width = bmp.width; cv.height = bmp.height;
+    cv.getContext('2d').drawImage(bmp, 0, 0);
+    bmp.close();
+    return cv;
+  };
+  const imgPrepare = async (fileName) => {
+    const storage = runtime.storage;
+    if (!storage) throw new Error('ไม่พบระบบเก็บ asset ของโปรเจกต์');
+    const f = await getFile(fileName);
+    const mx = imgMax, key = absPath(fileName) + '|' + mx + '|' + imgScale, sig = f.size + ':' + f.lastModified;
+    const hit = prepCache.get(key);
+    if (hit && hit.sig === sig) { prepCache.delete(key); prepCache.set(key, hit); return hit; } // ใช้ซ้ำ (และยกให้เป็นของใหม่สุด)
+    if (hit) { prepBytes -= hit.bytes; prepCache.delete(key); }
+    const src = await imgSource(fileName, f);
+    const { dw, dh } = imgFit(src.width, src.height, mx); // ขนาดที่แสดง (ย่อตามอัตราส่วนของภาพนี้เอง)
+    const w = Math.max(1, Math.round(dw * imgScale)), h = Math.max(1, Math.round(dh * imgScale)); // จำนวนพิกเซลที่เก็บจริง
+    let cv = src;
+    if (w !== src.width || h !== src.height) {
+      cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+      const g = cv.getContext('2d');
+      g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+      g.drawImage(src, 0, 0, w, h);
+    }
+    const blob = await new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('แปลงภาพไม่สำเร็จ'))), 'image/png'));
+    const data = new Uint8Array(await blob.arrayBuffer());
+    const asset = storage.createAsset(storage.AssetType.ImageBitmap, storage.DataFormat.PNG, data, null, true);
+    const e = { sig, asset, md5ext: asset.assetId + '.' + asset.dataFormat, ow: src.width, oh: src.height, mx, bytes: data.length };
+    prepCache.set(key, e); prepBytes += e.bytes;
+    while (prepBytes > PREP_CAP && prepCache.size > 1) { const k = prepCache.keys().next().value; prepBytes -= prepCache.get(k).bytes; prepCache.delete(k); }
+    return Object.assign({ cv }, e); // cv ใช้ตอนใส่ครั้งแรกเท่านั้น ไม่เก็บในแคช
+  };
+  let imgChain = Promise.resolve();
+  const imgSerial = (fn) => { const run = imgChain.then(() => fn()); imgChain = run.catch(() => {}); return run; }; // ใส่เข้า costume ทีละภาพ กันสลับ costume ปนกัน
   const imgLoadOne = async (t, fileName) => {
     if (!fileName) throw new Error('ชื่อไฟล์ว่าง');
     if (!renderer) throw new Error('โหลดภาพเข้า costume ไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
@@ -947,38 +1016,45 @@
     if (findCostume(t, name) >= 0 || imgBusy.has(bkey)) return false; // มีแล้ว/กำลังโหลดอยู่
     imgBusy.add(bkey);
     try {
-      const storage = runtime.storage;
-      if (!storage) throw new Error('ไม่พบระบบเก็บ asset ของโปรเจกต์');
-      const src = await imgSource(fileName);
-      const w = Math.max(1, Math.round(src.width * imgScale)), h = Math.max(1, Math.round(src.height * imgScale));
-      let cv = src;
-      if (w !== src.width || h !== src.height) {
-        cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-        const g = cv.getContext('2d');
-        g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
-        g.drawImage(src, 0, 0, w, h);
-      }
-      const blob = await new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('แปลงภาพไม่สำเร็จ'))), 'image/png'));
-      const data = new Uint8Array(await blob.arrayBuffer());
-      const asset = storage.createAsset(storage.AssetType.ImageBitmap, storage.DataFormat.PNG, data, null, true);
-      const md5ext = asset.assetId + '.' + asset.dataFormat;
-      const prev = t.currentCostume;
-      await vm.addCostume(md5ext, { name, asset, md5: md5ext, assetId: asset.assetId, dataFormat: asset.dataFormat, bitmapResolution: 2 }, t.id);
-      const idx = findCostume(t, name);
-      if (idx < 0) throw new Error('เพิ่ม costume ไม่สำเร็จ');
-      // addCostume ของ VM สลับไปแสดง costume ใหม่เอง → คืนให้ตัวละครแสดง costume เดิม (ถ้าระหว่างนั้นสคริปต์ไม่ได้เปลี่ยนเอง)
-      if (t.currentCostume === idx && prev !== idx) t.setCostume(prev);
-      // VM ตรึงบิตแมปไว้ที่ resolution 2 (แสดงเป็นครึ่งขนาด) → ตั้งสกินใหม่ให้แสดงเท่าขนาดภาพจริง ไม่ว่าจะย่อกี่เท่า
-      const c = t.getCostumes()[idx];
-      if (c && c.skinId != null && cv.width) {
-        try {
-          const res = cv.width / src.width;
-          cv.reusable = false;
-          renderer.updateBitmapSkin(c.skinId, cv, res, [src.width / 2, src.height / 2]);
-        } catch (e) { /* ใช้ขนาดที่ VM ตั้งให้ต่อไป */ }
-      }
-      return true;
+      const p = await imgPrepare(fileName);
+      return await imgSerial(async () => {
+        if (findCostume(t, name) >= 0) return false;
+        const prev = t.currentCostume;
+        await vm.addCostume(p.md5ext, { name, asset: p.asset, md5: p.md5ext, assetId: p.asset.assetId, dataFormat: p.asset.dataFormat, bitmapResolution: 2 }, t.id);
+        const idx = findCostume(t, name);
+        if (idx < 0) throw new Error('เพิ่ม costume ไม่สำเร็จ');
+        // addCostume ของ VM สลับไปแสดง costume ใหม่เอง → คืนให้ตัวละครแสดง costume เดิม (ถ้าระหว่างนั้นสคริปต์ไม่ได้เปลี่ยนเอง)
+        if (t.currentCostume === idx && prev !== idx) t.setCostume(prev);
+        // VM ตรึงบิตแมปไว้ที่ resolution 2 (แสดงเป็นครึ่งขนาด) → ตั้งสกินใหม่ให้แสดงตามขนาดที่คำนวณไว้
+        const c = t.getCostumes()[idx];
+        if (c && c.skinId != null) {
+          try {
+            const cv = p.cv || await imgBitmapCanvas(p.asset.data);
+            const { dw, dh } = imgFit(p.ow, p.oh, p.mx);
+            const res = Math.max(cv.width / dw, cv.height / dh); // ตัวคูณเดียว ไม่ให้ด้านไหนเกินขนาดที่ตั้งแม้พิกเซลถูกปัดเศษ
+            cv.reusable = false;
+            renderer.updateBitmapSkin(c.skinId, cv, res, [cv.width / res / 2, cv.height / res / 2]);
+            imgInfo.set(c, { ow: p.ow, oh: p.oh, fit: p.mx });
+            if (p.mx !== imgMax) await imgRefitOne(c); // ระหว่างโหลดมีการเปลี่ยนขนาดสูงสุดพอดี → ปรับตามค่าใหม่ทันที
+          } catch (e) { /* ใช้ขนาดที่ VM ตั้งให้ต่อไป */ }
+        }
+        return true;
+      });
     } finally { imgBusy.delete(bkey); }
+  };
+  // โหลดหลายภาพ: เตรียมพร้อมกันได้ IMG_PAR ภาพ, เลิกหยิบภาพถัดไปทันทีเมื่อ stop() เป็นจริง (เช่น ลิสเปลี่ยนแล้ว ภาพที่ไม่ต้องการแล้วไม่ถูกเริ่มโหลด)
+  const imgLoadMany = async (t, names, stop, onResult) => {
+    const queue = names.slice();
+    const worker = async () => {
+      while (queue.length && !stop()) {
+        const n = queue.shift();
+        let err = null;
+        try { await imgLoadOne(t, n); } catch (e) { err = e; }
+        onResult(n, err);
+        await new Promise((r) => setTimeout(r, 0)); // ปล่อยให้เฟรมอื่นทำงานคั่น
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(IMG_PAR, queue.length) }, worker));
   };
   const imgDelete = (t, pred) => { // คืน { n: ลบกี่ภาพ, blocked: ลบไม่ได้เพราะเป็น costume สุดท้าย }
     let n = 0, blocked = false;
@@ -1002,8 +1078,8 @@
   };
 
   // ---------- ซิงก์ภาพอัตโนมัติ: ดูลิสเป็นระยะ ถ้าเปลี่ยนจึงค่อยลบที่ไม่มี/เพิ่มที่ขาด (ไม่เปลี่ยน = แทบไม่ใช้แรง) ----------
-  const SYNC_POLL_MS = 250, SYNC_VERIFY_MS = 2000, SYNC_RETRY_MS = 10000;
-  const isy = { on: false, t: null, list: null, snap: null, desired: new Set(), dirty: false, running: false, timer: 0, lastVerify: 0, failed: new Map(), err: '', gen: 0 };
+  const SYNC_POLL_MS = 100, SYNC_VERIFY_MS = 2000, SYNC_RETRY_MS = 10000;
+  const isy = { on: false, t: null, list: null, snap: null, desired: new Set(), dirty: false, running: false, timer: 0, lastVerify: 0, failed: new Map(), err: '', gen: 0, graceMs: 10000, keep: 50, absent: new Map() };
   const syncNames = (list) => { const s = new Set(); for (const x of list.value) { const n = Cast.toString(x); if (n) s.add(n); } return s; };
   const syncSame = (a, b) => { // เทียบแบบหยุดทันทีที่เจอต่าง ไม่คัดลอก/ไม่สร้างอะไรใหม่
     if (!a || a.length !== b.length) return false;
@@ -1022,17 +1098,25 @@
         if (!runtime.targets.includes(t)) { isy.err = 'ตัวละครปลายทางถูกลบแล้ว จึงหยุดซิงก์'; syncStop(); return; }
         const want = isy.desired, have = new Set();
         for (const c of t.getCostumes()) if (c.name.startsWith(IMG_PREFIX)) have.add(c.name.slice(IMG_PREFIX.length));
+        // ภาพที่ไม่อยู่ในลิส: ไม่ลบทันที (กันเลื่อนขึ้นลงแล้วภาพที่เพิ่งผ่านไปต้องโหลดใหม่) รอจนไม่อยู่ในลิสเกิน graceMs
+        // และเก็บค้างไว้ไม่เกิน keep ภาพ — ถ้าเกินลบตัวที่หลุดลิสมานานสุดก่อน
+        const now = performance.now();
+        for (const n of [...isy.absent.keys()]) if (want.has(n) || !have.has(n)) isy.absent.delete(n); // กลับเข้าลิสแล้ว/ถูกลบไปแล้ว
+        for (const n of have) if (!want.has(n) && !isy.absent.has(n)) isy.absent.set(n, now);
+        const order = [...isy.absent.entries()].sort((p, q) => p[1] - q[1]); // เก่าสุดก่อน
         const drop = new Set();
-        for (const n of have) if (!want.has(n)) drop.add(IMG_PREFIX + n);
-        if (drop.size) imgDelete(t, (c) => drop.has(c.name)); // ลบก่อนเพิ่ม เพื่อคืนหน่วยความจำก่อน
-        const now = performance.now(), add = [];
+        for (const [n, since] of order) if (now - since >= isy.graceMs) drop.add(IMG_PREFIX + n);
+        let over = order.length - drop.size - isy.keep;
+        for (const [n] of order) { if (over <= 0) break; if (!drop.has(IMG_PREFIX + n)) { drop.add(IMG_PREFIX + n); over--; } }
+        if (drop.size) { imgDelete(t, (c) => drop.has(c.name)); for (const d of drop) isy.absent.delete(d.slice(IMG_PREFIX.length)); } // ลบก่อนเพิ่ม เพื่อคืนหน่วยความจำก่อน
+        const add = [];
         for (const n of want) if (!have.has(n)) { const f = isy.failed.get(n); if (f === undefined || now - f > SYNC_RETRY_MS) add.push(n); }
         let fail = 0, first = '';
-        for (const n of add) {
-          if (!isy.on || gen !== isy.gen || isy.dirty) break; // ลิสเปลี่ยนระหว่างทาง → วนคำนวณใหม่
-          try { await imgLoadOne(t, n); isy.failed.delete(n); } catch (e) { isy.failed.set(n, e && e.noCover ? Infinity : performance.now()); fail++; if (!first) first = n + ': ' + errMsg(e); }
-          await new Promise((r) => setTimeout(r, 0)); // ทีละภาพ คั่นด้วยการปล่อยเฟรม
-        }
+        await imgLoadMany(t, add, () => !isy.on || gen !== isy.gen || isy.dirty, (n, e) => { // ลิสเปลี่ยนระหว่างทาง → หยุดหยิบภาพเก่า แล้ววนคำนวณใหม่
+          if (!e) { isy.failed.delete(n); return; }
+          isy.failed.set(n, e.noCover ? Infinity : performance.now()); fail++;
+          if (!first) first = n + ': ' + errMsg(e);
+        });
         if (!isy.dirty) isy.err = fail ? 'ซิงก์ภาพ: โหลดไม่สำเร็จ ' + fail + ' ไฟล์ (ไฟล์แรก: ' + first + ') ไฟล์ที่ไม่มีภาพปกจะไม่ลองซ้ำ ที่เหลือลองใหม่ทุก 10 วินาที' : '';
       }
     } catch (e) { isy.err = errMsg(e); } finally { isy.running = false; }
@@ -1045,14 +1129,14 @@
       for (const k of isy.failed.keys()) if (!isy.desired.has(k)) isy.failed.delete(k);
       isy.dirty = true;
     }
-    const n = performance.now();
-    if (!isy.running && n - isy.lastVerify > SYNC_VERIFY_MS) { isy.lastVerify = n; isy.dirty = true; } // ตรวจซ้ำเป็นครั้งคราว เผื่อมีคนลบ/แก้ costume เอง
+    const n = performance.now(), vi = isy.absent.size ? 500 : SYNC_VERIFY_MS; // มีภาพรอลบอยู่ → ดูถี่ขึ้นเพื่อลบตรงเวลา
+    if (!isy.running && n - isy.lastVerify > vi) { isy.lastVerify = n; isy.dirty = true; } // ตรวจซ้ำเป็นครั้งคราว เผื่อมีคนลบ/แก้ costume เอง
     if (isy.dirty && !isy.running) syncRun();
   };
   const syncStart = (list, t) => {
     syncStop();
     isy.on = true; isy.gen++; isy.list = list; isy.t = t; isy.snap = null; isy.desired = new Set();
-    isy.dirty = false; isy.failed.clear(); isy.err = ''; isy.lastVerify = 0;
+    isy.dirty = false; isy.failed.clear(); isy.absent.clear(); isy.err = ''; isy.lastVerify = 0;
     isy.timer = setInterval(syncTick, SYNC_POLL_MS);
     syncTick();
   };
@@ -1445,6 +1529,7 @@
 
           { blockType: Scratch.BlockType.LABEL, text: 'ภาพ/ภาพปกใน costume (โหลดไว้ล่วงหน้า)' },
           { opcode: 'imgSetRes', blockType: BC, text: 'ตั้งความละเอียดภาพที่โหลด [S] (0.0-1.0)', arguments: { S: { type: AN, defaultValue: 0.5 } } },
+          { opcode: 'imgSetMax', blockType: BC, text: 'ตั้งขนาดภาพสูงสุด [PX] px (ด้านยาวสุด, 0 = ไม่จำกัด) และปรับภาพที่โหลดแล้วด้วย', arguments: { PX: { type: AN, defaultValue: 100 } } },
           { opcode: 'imgLoad', blockType: BC, text: 'โหลดภาพของไฟล์ [NAME] เข้า costume ของ [TARGET]', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgLoadList', blockType: BC, text: 'โหลดภาพของไฟล์ตามลิส [LIST] เข้า costume ของ [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgCount', blockType: BR, text: 'จำนวนภาพที่โหลดไว้ใน [TARGET]', arguments: { TARGET: { type: AS, menu: 'targets' } } },
@@ -1453,6 +1538,7 @@
           { opcode: 'imgRemoveList', blockType: BC, text: 'ลบภาพตามลิส [LIST] ที่โหลดไว้จาก [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgRemoveAll', blockType: BC, text: 'ลบภาพที่โหลดไว้ทั้งหมดจาก [TARGET]', arguments: { TARGET: { type: AS, menu: 'targetsAll' } } },
           { opcode: 'imgSyncOn', blockType: BC, text: 'เปิดซิงก์ภาพอัตโนมัติ: ไฟล์ในลิส [LIST] → costume ของ [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgSyncKeep', blockType: BC, text: 'ตั้งการเก็บภาพที่ไม่อยู่ในลิสแล้ว: รอ [SEC] วินาทีก่อนลบ เก็บค้างไว้ไม่เกิน [N] ภาพ', arguments: { SEC: { type: AN, defaultValue: 10 }, N: { type: AN, defaultValue: 50 } } },
           { opcode: 'imgSyncOff', blockType: BC, text: 'ปิดซิงก์ภาพอัตโนมัติ' },
           { opcode: 'imgSyncActive', blockType: BB, text: 'ซิงก์ภาพอัตโนมัติเปิดอยู่?' },
           { opcode: 'imgSyncBusy', blockType: BB, text: 'ซิงก์ภาพกำลังโหลด/ลบอยู่?' },
@@ -1927,6 +2013,13 @@
     // ----- ภาพใน costume -----
     getTargetsAll() { return [{ text: 'ทุกตัวละคร', value: '_all_' }].concat(this.getTargets()); }
     imgSetRes(a) { imgScale = Math.min(1, Math.max(0.01, Cast.toNumber(a.S) || 0)); }
+    imgSetMax(a) {
+      imgMax = Math.max(0, Math.floor(Cast.toNumber(a.PX) || 0));
+      return safe(async () => {
+        const r = await imgRefitAll();
+        if (r.skipped) throw new Error('ปรับขนาดไม่ได้ ' + r.skipped + ' ภาพ (ภาพที่โหลดไว้จากรอบก่อนเปิดโปรเจกต์ใหม่ หรือไม่มีข้อมูลภาพเก็บไว้) ลบแล้วโหลดใหม่จะได้ขนาดตามค่าที่ตั้ง');
+      });
+    }
     imgLoad(a, util) {
       let t;
       try { t = this._target(a.TARGET, util); } catch (e) { lastError = errMsg(e); return; }
@@ -1941,11 +2034,9 @@
       return safe(async () => {
         const tok = imgTok;
         let fail = 0, first = '';
-        for (const n of names) {
-          if (tok !== imgTok) break; // ถูกสั่งลบทั้งหมดระหว่างโหลด → เลิกโหลดต่อ
-          try { await imgLoadOne(t, n); } catch (e) { fail++; if (!first) first = n + ': ' + errMsg(e); }
-          await new Promise((r) => setTimeout(r, 0)); // ปล่อยให้เฟรมอื่นทำงานคั่น
-        }
+        await imgLoadMany(t, names, () => tok !== imgTok, (n, e) => { // ถูกสั่งลบทั้งหมดระหว่างโหลด → เลิกโหลดต่อ
+          if (e) { fail++; if (!first) first = n + ': ' + errMsg(e); }
+        });
         if (fail) throw new Error('โหลดภาพไม่สำเร็จ ' + fail + ' ไฟล์ (ไฟล์แรก: ' + first + ')');
       });
     }
@@ -1980,6 +2071,11 @@
     // ----- ซิงก์ภาพอัตโนมัติ -----
     imgSyncOn(a, util) {
       return trySync(() => { syncStart(this._findList(a.LIST, util), this._target(a.TARGET, util)); });
+    }
+    imgSyncKeep(a) {
+      isy.graceMs = Math.min(3600, Math.max(0, Cast.toNumber(a.SEC) || 0)) * 1000;
+      isy.keep = Math.max(0, Math.floor(Cast.toNumber(a.N) || 0));
+      isy.dirty = true;
     }
     imgSyncOff() { syncStop(); }
     imgSyncActive() { return isy.on; }
