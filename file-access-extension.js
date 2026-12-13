@@ -583,6 +583,7 @@
   const resetTargets = () => {
     if (!renderer) return;
     const ids = new Set([...imgByTarget.values()].map((c) => c.id));
+    for (const id of skinById.keys()) ids.add(id); // สกินจากแคชภาพก็คืนกลับเป็น costume เมื่อกดหยุด/ธงเขียว
     for (const t of runtime.targets) {
       const d = renderer._allDrawables[t.drawableID];
       if (d && d.skin && ((skin && d.skin === skin) || ids.has(d.skin.id))) t.setCostume(t.currentCostume);
@@ -981,6 +982,18 @@
     bmp.close();
     return cv;
   };
+  const imgResize = (src, mx, sc) => { // ย่อภาพตามอัตราส่วนของภาพนี้เอง → { cv: ผืนผ้าที่ย่อแล้ว, dw/dh: ขนาดที่จะแสดง }
+    const { dw, dh } = imgFit(src.width, src.height, mx);
+    const w = Math.max(1, Math.round(dw * sc)), h = Math.max(1, Math.round(dh * sc)); // จำนวนพิกเซลที่เก็บจริง
+    let cv = src;
+    if (w !== src.width || h !== src.height) {
+      cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+      const g = cv.getContext('2d');
+      g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+      g.drawImage(src, 0, 0, w, h);
+    }
+    return { cv, dw, dh };
+  };
   const imgPrepare = async (fileName) => {
     const storage = runtime.storage;
     if (!storage) throw new Error('ไม่พบระบบเก็บ asset ของโปรเจกต์');
@@ -990,15 +1003,7 @@
     if (hit && hit.sig === sig) { prepCache.delete(key); prepCache.set(key, hit); return hit; } // ใช้ซ้ำ (และยกให้เป็นของใหม่สุด)
     if (hit) { prepBytes -= hit.bytes; prepCache.delete(key); }
     const src = await imgSource(fileName, f);
-    const { dw, dh } = imgFit(src.width, src.height, mx); // ขนาดที่แสดง (ย่อตามอัตราส่วนของภาพนี้เอง)
-    const w = Math.max(1, Math.round(dw * imgScale)), h = Math.max(1, Math.round(dh * imgScale)); // จำนวนพิกเซลที่เก็บจริง
-    let cv = src;
-    if (w !== src.width || h !== src.height) {
-      cv = document.createElement('canvas'); cv.width = w; cv.height = h;
-      const g = cv.getContext('2d');
-      g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
-      g.drawImage(src, 0, 0, w, h);
-    }
+    const { cv } = imgResize(src, mx, imgScale);
     const blob = await new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('แปลงภาพไม่สำเร็จ'))), 'image/png'));
     const data = new Uint8Array(await blob.arrayBuffer());
     const asset = storage.createAsset(storage.AssetType.ImageBitmap, storage.DataFormat.PNG, data, null, true);
@@ -1140,6 +1145,156 @@
     isy.timer = setInterval(syncTick, SYNC_POLL_MS);
     syncTick();
   };
+
+  // ---------- แคชภาพในหน่วยความจำ (ไม่ใช้ costume) ----------
+  // เก็บแต่ละภาพเป็นสกินในตัวเรนเดอร์ แล้ว "แสดงภาพแคช" ก็แค่สลับสกินของตัวละคร (ทันที ไม่มีการเข้ารหัส PNG/hash/อัปเดตแท็บ costume และไม่ถูกเซฟลงโปรเจกต์)
+  // ลำดับโหลด: คำขอจากบล็อก "แสดง" (ภาพที่กำลังจะเห็น) ใหม่สุดก่อน แล้วค่อยลิสที่สั่งโหลดไว้ล่วงหน้า / คำขอที่ไม่ถูกเรียกซ้ำเกิน 1.2 วินาที = เลื่อนผ่านไปแล้ว ข้ามไม่โหลด
+  const SKIN_SOFT_MS = 1200, SKIN_RETRY_MS = 10000;
+  const skins = new Map();    // key → { id, key, name, ow, oh, mx, sc, sig, used }
+  const skinById = new Map(); // skinId → entry
+  const skinJobs = new Map(); // key → { key, name, soft, t, seq, running, waiters }
+  const skinFail = new Map(); // key → { t, noCover }
+  const ssy = { on: false, list: null, snap: null, keys: [], names: [] };
+  let skinCap = 200, skinTtl = 30000, skinActive = 0, skinSeq = 0, skinEpoch = 0, skinErr = '', skinTimer = 0;
+  const skinFresh = (e) => !!e && e.mx === imgMax && e.sc === imgScale;
+  const skinPrepare = async (name) => {
+    const f = await getFile(name);
+    const mx = imgMax, sc = imgScale;
+    const src = await imgSource(name, f);
+    const r = imgResize(src, mx, sc);
+    return { cv: r.cv, dw: r.dw, dh: r.dh, ow: src.width, oh: src.height, mx, sc, sig: f.size + ':' + f.lastModified };
+  };
+  const skinShownBy = (id, fn) => { // ทุกตัวละคร/โคลนที่กำลังแสดงสกินนี้อยู่
+    for (const t of runtime.targets) { const d = renderer._allDrawables[t.drawableID]; if (d && d.skin && d.skin.id === id) fn(t); }
+  };
+  const skinSwap = (old, ne) => { // แทนที่ภาพเดิมด้วยภาพใหม่ (เช่น ตั้งขนาดใหม่) ตัวที่แสดงอยู่เปลี่ยนตามโดยไม่กะพริบ
+    skinShownBy(old.id, (t) => renderer.updateDrawableSkinId(t.drawableID, ne.id));
+    skinById.delete(old.id);
+    try { renderer.destroySkin(old.id); } catch (e) { /* ignore */ }
+  };
+  const skinDrop = (e) => { // ลบออกจากแคช: ตัวที่แสดงภาพนี้อยู่กลับไปแสดง costume ของตัวเอง แล้วคืนหน่วยความจำ
+    if (skins.get(e.key) === e) skins.delete(e.key);
+    skinById.delete(e.id);
+    if (renderer) {
+      skinShownBy(e.id, (t) => t.setCostume(t.currentCostume));
+      try { renderer.destroySkin(e.id); } catch (x) { /* ignore */ }
+    }
+  };
+  const skinEvict = () => {
+    const now = performance.now(), hot = new Set();
+    if (renderer) for (const t of runtime.targets) { const d = renderer._allDrawables[t.drawableID]; const e = d && d.skin && skinById.get(d.skin.id); if (e) { e.used = now; hot.add(e); } } // ที่กำลังแสดงอยู่ = ใช้งานอยู่
+    for (const k of ssy.keys) { const e = skins.get(k); if (e) { e.used = now; hot.add(e); } } // ที่อยู่ในลิสซิงก์ = ใช้งานอยู่
+    if (skinTtl > 0) for (const e of [...skins.values()]) if (now - e.used > skinTtl) skinDrop(e);
+    if (skins.size > skinCap) {
+      const arr = [...skins.values()].sort((p, q) => (hot.has(p) - hot.has(q)) || (p.used - q.used)); // ที่ไม่ได้ใช้ออกก่อน (เก่าสุดก่อน) ที่กำลังใช้อยู่ออกเป็นลำดับสุดท้าย
+      for (let i = 0; skins.size > skinCap && i < arr.length; i++) skinDrop(arr[i]);
+    }
+  };
+  const skinEnqueue = (name, soft) => {
+    const key = keyOf(name);
+    let j = skinJobs.get(key);
+    if (j) { if (soft) j.t = performance.now(); else j.soft = false; return j; }
+    const f = skinFail.get(key);
+    if (f && (f.noCover || performance.now() - f.t < SKIN_RETRY_MS)) return null; // เพิ่งล้ม/ไม่มีภาพปก → ไม่รัวซ้ำ
+    j = { key, name, soft, t: performance.now(), seq: ++skinSeq, running: false, waiters: [] };
+    skinJobs.set(key, j);
+    skinPump();
+    return j;
+  };
+  const skinPump = () => {
+    while (skinActive < IMG_PAR) {
+      const now = performance.now();
+      let best = null;
+      for (const j of skinJobs.values()) {
+        if (j.running) continue;
+        if (j.soft && now - j.t > SKIN_SOFT_MS) { skinJobs.delete(j.key); continue; } // เลื่อนผ่านไปแล้ว
+        if (!best || (j.soft && !best.soft) || (j.soft === best.soft && (j.soft ? (j.t > best.t || (j.t === best.t && j.seq > best.seq)) : j.seq < best.seq))) best = j;
+      }
+      if (!best) return;
+      skinRun(best);
+    }
+  };
+  const skinEnsureTimer = () => {
+    if (skinTimer) return;
+    skinTimer = setInterval(() => {
+      skinEvict();
+      if (ssy.on) for (let i = 0; i < ssy.keys.length; i++) if (!skinFresh(skins.get(ssy.keys[i]))) skinEnqueue(ssy.names[i], false); // ลองใหม่ตัวที่ยังไม่มี/ล้มไปแล้ว/ค่าขนาดเปลี่ยน
+      if (!skins.size && !skinJobs.size && !ssy.on) { clearInterval(skinTimer); skinTimer = 0; } // ว่างแล้วเลิกตั้งเวลา ไม่กินแรงตอนไม่ได้ใช้
+    }, 1000);
+  };
+  const skinRun = async (j) => {
+    j.running = true; skinActive++;
+    const ep = skinEpoch;
+    let err = null;
+    try {
+      const prep = await skinPrepare(j.name);
+      if (!renderer) throw new Error('แสดงภาพไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
+      if (ep === skinEpoch) { // ถ้าระหว่างนั้นมีการสั่งลบแคชทั้งหมด ผลที่ได้ทิ้งไป
+        const res = Math.max(prep.cv.width / prep.dw, prep.cv.height / prep.dh); // ตัวคูณเดียว ไม่ให้ด้านไหนเกินขนาดที่ตั้ง
+        const id = renderer.createBitmapSkin(prep.cv, res, [prep.cv.width / res / 2, prep.cv.height / res / 2]);
+        const e = { id, key: j.key, name: j.name, ow: prep.ow, oh: prep.oh, mx: prep.mx, sc: prep.sc, sig: prep.sig, used: performance.now() };
+        const old = skins.get(j.key);
+        skins.set(j.key, e); skinById.set(id, e);
+        if (old) skinSwap(old, e);
+        skinFail.delete(j.key);
+        skinEnsureTimer();
+        skinEvict();
+      }
+    } catch (x) {
+      err = x;
+      skinFail.set(j.key, { t: performance.now(), noCover: !!x.noCover });
+      skinErr = j.name + ': ' + errMsg(x);
+    }
+    skinJobs.delete(j.key); skinActive--; j.running = false;
+    for (const w of j.waiters) { if (err) w.rej(err); else w.res(); }
+    skinPump();
+  };
+  const skinLoadWait = (name) => { // รอจนโหลดเสร็จ (บล็อก "โหลดเข้าแคช")
+    const key = keyOf(name);
+    if (skinFresh(skins.get(key))) { skins.get(key).used = performance.now(); return Promise.resolve(); }
+    skinFail.delete(key); // สั่งโหลดเองตรงๆ → ลองใหม่เสมอ
+    const j = skinEnqueue(name, false);
+    return new Promise((res, rej) => j.waiters.push({ res, rej }));
+  };
+  const skinShow = (t, name) => { // เรียกซ้ำทุกเฟรมได้ ถ้าแสดงอยู่แล้วแทบไม่เสียแรง
+    const key = keyOf(name), e = skins.get(key);
+    if (e) {
+      e.used = performance.now();
+      if (t.drawableID != null) {
+        const d = renderer._allDrawables[t.drawableID];
+        if (!(d && d.skin && d.skin.id === e.id)) { renderer.updateDrawableSkinId(t.drawableID, e.id); if (runtime.requestRedraw) runtime.requestRedraw(); }
+      }
+      if (!skinFresh(e)) skinEnqueue(name, true); // ตั้งขนาด/ความละเอียดใหม่ → โหลดใหม่เบื้องหลัง ระหว่างนี้แสดงของเดิมไปก่อน
+      return;
+    }
+    skinEnqueue(name, true); // ยังไม่มี → เริ่มโหลดให้ (ไม่รอ) แล้วค่อยเรียกซ้ำเมื่อพร้อม
+  };
+  const skinClear = () => {
+    skinEpoch++;
+    for (const j of [...skinJobs.values()]) if (!j.running) { skinJobs.delete(j.key); for (const w of j.waiters) w.res(); }
+    for (const e of [...skins.values()]) skinDrop(e);
+    skinFail.clear();
+  };
+  const skinSyncTick = () => {
+    if (!ssy.on || document.hidden) return;
+    const v = ssy.list.value;
+    if (syncSame(ssy.snap, v)) return;
+    ssy.snap = v.slice();
+    const seen = new Set(), keys = [], names = [];
+    for (const x of v) {
+      const n = Cast.toString(x);
+      if (!n) continue;
+      const k = keyOf(n);
+      if (seen.has(k)) continue;
+      seen.add(k); keys.push(k); names.push(n);
+      const e = skins.get(k);
+      if (skinFresh(e)) e.used = performance.now(); else skinEnqueue(n, false);
+    }
+    ssy.keys = keys; ssy.names = names;
+    skinEnsureTimer();
+  };
+  let skinSyncTimer = 0;
+  const skinSyncStop = () => { ssy.on = false; clearInterval(skinSyncTimer); skinSyncTimer = 0; ssy.keys = []; ssy.names = []; };
 
   // ---------- เล่น / คิว ----------
   const loadPath = async (path) => {
@@ -1414,7 +1569,7 @@
 
   const prevDispose2 = window.__twFileAccessDispose;
   window.__twFileAccessDispose = () => {
-    try { fxAbort(); anTok++; imgTok++; syncStop(); if (actx) actx.close().catch(() => {}); } catch (e) { /* ignore */ }
+    try { fxAbort(); anTok++; imgTok++; syncStop(); skinSyncStop(); skinClear(); clearInterval(skinTimer); skinTimer = 0; if (actx) actx.close().catch(() => {}); } catch (e) { /* ignore */ }
     if (prevDispose2) prevDispose2();
   };
 
@@ -1544,6 +1699,20 @@
           { opcode: 'imgSyncBusy', blockType: BB, text: 'ซิงก์ภาพกำลังโหลด/ลบอยู่?' },
           { opcode: 'imgSyncError', blockType: BR, text: 'ข้อผิดพลาดการซิงก์ภาพ' },
 
+
+          { blockType: Scratch.BlockType.LABEL, text: 'ภาพแคชในหน่วยความจำ (เร็ว ไม่ใช้ costume)' },
+          { opcode: 'cacheLoad', blockType: BC, text: 'โหลดภาพของไฟล์ [NAME] เข้าแคชหน่วยความจำ', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' } } },
+          { opcode: 'cacheLoadList', blockType: BC, text: 'โหลดภาพของไฟล์ตามลิส [LIST] เข้าแคชหน่วยความจำ', arguments: { LIST: { type: AS, menu: 'lists' } } },
+          { opcode: 'cacheSyncOn', blockType: BC, text: 'เปิดโหลดภาพเข้าแคชอัตโนมัติจากลิส [LIST]', arguments: { LIST: { type: AS, menu: 'lists' } } },
+          { opcode: 'cacheSyncOff', blockType: BC, text: 'ปิดโหลดภาพเข้าแคชอัตโนมัติ' },
+          { opcode: 'cacheShow', blockType: BC, text: 'แสดงภาพแคช [NAME] บน [TARGET] (ถ้ายังไม่มีจะเริ่มโหลดให้เอง)', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'cacheReady', blockType: BB, text: 'ภาพแคช [NAME] พร้อมแล้ว?', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' } } },
+          { opcode: 'cacheCount', blockType: BR, text: 'จำนวนภาพในแคช' },
+          { opcode: 'cachePending', blockType: BR, text: 'จำนวนภาพที่รอโหลดอยู่' },
+          { opcode: 'cacheSet', blockType: BC, text: 'ตั้งแคชภาพ: เก็บไม่เกิน [N] ภาพ ลบภาพที่ไม่ได้ใช้เกิน [SEC] วินาที (0 = ไม่ลบตามเวลา)', arguments: { N: { type: AN, defaultValue: 200 }, SEC: { type: AN, defaultValue: 30 } } },
+          { opcode: 'cacheRemove', blockType: BC, text: 'ลบภาพแคช [NAME]', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' } } },
+          { opcode: 'cacheClear', blockType: BC, text: 'ลบภาพแคชทั้งหมด' },
+          { opcode: 'cacheError', blockType: BR, text: 'ข้อผิดพลาดล่าสุดของแคชภาพ' },
 
           { blockType: Scratch.BlockType.LABEL, text: 'YouTube (ลงชื่อเข้า + เพลย์ลิสต์)' },
           { opcode: 'ytSetClientId', blockType: BC, text: 'ตั้ง Google Client ID เป็น [ID]', arguments: { ID: { type: AS, defaultValue: 'xxxx.apps.googleusercontent.com' } } },
@@ -1815,7 +1984,7 @@
         const t = this._target(a.TARGET, util);
         const d = renderer && renderer._allDrawables[t.drawableID];
         const c = imgByTarget.get(t.id);
-        if (d && d.skin && ((skin && d.skin === skin) || (c && d.skin.id === c.id))) t.setCostume(t.currentCostume);
+        if (d && d.skin && ((skin && d.skin === skin) || (c && d.skin.id === c.id) || (d.skin && skinById.has(d.skin.id)))) t.setCostume(t.currentCostume);
       });
     }
     fitVideo(a, util) {
@@ -2081,6 +2250,52 @@
     imgSyncActive() { return isy.on; }
     imgSyncBusy() { return isy.on && isy.running; }
     imgSyncError() { return isy.err; }
+
+    // ----- ภาพแคชในหน่วยความจำ -----
+    cacheLoad(a) { return safe(async () => { await skinLoadWait(Cast.toString(a.NAME)); }); }
+    cacheLoadList(a, util) {
+      let names;
+      try { names = [...new Set(this._findList(a.LIST, util).value.map((x) => Cast.toString(x)).filter(Boolean))]; } catch (e) { lastError = errMsg(e); return; }
+      return safe(async () => {
+        const rs = await Promise.allSettled(names.map((n) => skinLoadWait(n)));
+        const bad = rs.map((r, i) => [r, i]).filter(([r]) => r.status === 'rejected');
+        if (bad.length) throw new Error('โหลดภาพเข้าแคชไม่สำเร็จ ' + bad.length + ' ไฟล์ (ไฟล์แรก: ' + names[bad[0][1]] + ': ' + errMsg(bad[0][0].reason) + ')');
+      });
+    }
+    cacheSyncOn(a, util) {
+      return trySync(() => {
+        if (!renderer) throw new Error('แสดงภาพไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
+        skinSyncStop();
+        ssy.list = this._findList(a.LIST, util); ssy.snap = null; ssy.on = true;
+        skinSyncTimer = setInterval(skinSyncTick, 100);
+        skinSyncTick(); skinEnsureTimer();
+      });
+    }
+    cacheSyncOff() { skinSyncStop(); }
+    cacheShow(a, util) {
+      return trySync(() => {
+        if (!renderer) throw new Error('แสดงภาพไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
+        skinShow(this._target(a.TARGET, util), Cast.toString(a.NAME));
+      });
+    }
+    cacheReady(a) { return skinFresh(skins.get(keyOf(Cast.toString(a.NAME)))); }
+    cacheCount() { return skins.size; }
+    cachePending() { return skinJobs.size; }
+    cacheSet(a) {
+      skinCap = Math.max(1, Math.floor(Cast.toNumber(a.N)) || 1);
+      skinTtl = Math.min(86400, Math.max(0, Cast.toNumber(a.SEC) || 0)) * 1000;
+      skinEvict();
+    }
+    cacheRemove(a) {
+      return trySync(() => {
+        const key = keyOf(Cast.toString(a.NAME)), e = skins.get(key), j = skinJobs.get(key);
+        if (j && !j.running) { skinJobs.delete(key); for (const w of j.waiters) w.res(); }
+        if (e) skinDrop(e);
+        skinFail.delete(key);
+      });
+    }
+    cacheClear() { return trySync(() => { skinClear(); }); }
+    cacheError() { return skinErr; }
 
     // ----- YouTube -----
     ytSetClientId(a) {
