@@ -612,51 +612,412 @@
     renderer.updateDrawableSkinId(t.drawableID, imgByTarget.get(t.id).id);
   };
 
+  // ---------- เอฟเฟกต์ตอนหยุด/เล่นต่อ: สถานะ (ตัวทำงานอยู่ถัดลงไป) ----------
+  const FX_MIN_RATE = 0.0625; // ความเร็วต่ำสุดที่เบราว์เซอร์รองรับ
+  const fx = { mode: 'off', dur: 0.5, active: false, target: '', tok: 0, gen: 0, base: 1, rate: 1, level: 1, pitch: true, useFade: false, useSlow: false, timer: 0 };
+
   // ---------- Analyser (คลื่นเสียงสำหรับ visualizer) สร้างเมื่อใช้งานครั้งแรกเท่านั้น ----------
-  let actx = null, analyser = null, freq = null, wave = null;
+  // กราฟเสียง: media → analyser → userGain (ระดับเสียงที่ผู้ใช้ตั้ง) → fadeGain (เฟดตอนหยุด/เล่นต่อ) → ลำโพง
+  // analyser อยู่ก่อน gain ทั้งสองตัว (และ media.volume ถูกตรึงไว้ที่ 1) → ค่า visualizer ไม่ขึ้นกับระดับเสียงหรือการเฟด
+  let actx = null, analyser = null, userGain = null, fadeGain = null, freq = null, wave = null;
+  let userVol = 1;
   let freqT = 0, waveT = 0, barsVer = 0, smoothing = 0.7;
-  let barsCache = { ver: -1, n: 0, arr: [] };
+  let freqSilent = false, waveSilent = false;
+  let barsCache = { ver: -1, byN: new Map() };
+  let levelCache = { t: -1, v: 0 };
+  const edgesCache = new Map();
+  const REFRESH_MS = 14; // ไม่ดึง FFT ถี่เกินจอ 60 Hz
   const ensureAnalyser = () => {
     if (analyser) return;
     const AC = window.AudioContext || window.webkitAudioContext;
     if (!AC) throw new Error('ไม่รองรับ Web Audio');
-    actx = new AC();
-    const src = actx.createMediaElementSource(media);
-    analyser = actx.createAnalyser();
-    analyser.fftSize = 2048;
-    analyser.smoothingTimeConstant = smoothing;
-    src.connect(analyser);
-    analyser.connect(actx.destination);
-    freq = new Uint8Array(analyser.frequencyBinCount);
-    wave = new Uint8Array(analyser.fftSize);
+    const ctx = new AC();
+    try {
+      const src = ctx.createMediaElementSource(media);
+      const an = ctx.createAnalyser();
+      an.fftSize = 2048;
+      an.smoothingTimeConstant = smoothing;
+      const ug = ctx.createGain(), fg = ctx.createGain();
+      ug.gain.value = userVol;
+      fg.gain.value = fx.level;
+      src.connect(an); an.connect(ug); ug.connect(fg); fg.connect(ctx.destination);
+      media.volume = 1; // ให้ gain ด้านหลัง analyser คุมระดับเสียงแทน
+      actx = ctx; analyser = an; userGain = ug; fadeGain = fg;
+      freq = new Uint8Array(an.frequencyBinCount);
+      wave = new Uint8Array(an.fftSize);
+    } catch (e) { try { ctx.close(); } catch (_) { /* ignore */ } throw e; }
   };
   const refreshFreq = () => {
     ensureAnalyser(); resumeCtx();
+    if (freqSilent && media.paused) return; // หยุดอยู่และแท่งลดเหลือ 0 หมดแล้ว ไม่ต้องคำนวณ FFT ซ้ำ
     const n = performance.now();
-    if (n - freqT > 8) { analyser.getByteFrequencyData(freq); freqT = n; barsVer++; }
+    if (n - freqT > REFRESH_MS) {
+      analyser.getByteFrequencyData(freq); freqT = n; barsVer++;
+      if (media.paused) { let m = 0; for (let i = 0; i < freq.length; i++) if (freq[i] > m) m = freq[i]; freqSilent = m === 0; } else freqSilent = false;
+    }
   };
   const refreshWave = () => {
     ensureAnalyser(); resumeCtx();
+    if (waveSilent && media.paused) return;
     const n = performance.now();
-    if (n - waveT > 8) { analyser.getByteTimeDomainData(wave); waveT = n; }
+    if (n - waveT > REFRESH_MS) {
+      analyser.getByteTimeDomainData(wave); waveT = n;
+      if (media.paused) { let q = true; for (let i = 0; i < wave.length; i++) if (wave[i] !== 128) { q = false; break; } waveSilent = q; } else waveSilent = false;
+    }
   };
-  const computeBars = (n) => {
-    refreshFreq();
-    if (barsCache.ver === barsVer && barsCache.n === n) return barsCache.arr;
+  const barEdges = (n) => { // ขอบของแต่ละแท่ง (สเกลลอการิทึม 40 Hz – 16 kHz) คำนวณครั้งเดียวต่อจำนวนแท่ง
+    const key = n + '@' + actx.sampleRate;
+    let e = edgesCache.get(key);
+    if (e) return e;
     const bins = freq.length, hz = actx.sampleRate / analyser.fftSize;
     const fmin = 40, fmax = Math.min(16000, actx.sampleRate / 2);
-    const out = new Array(n);
+    e = new Int32Array(n + 1);
     let prev = Math.max(1, Math.round(fmin / hz));
+    e[0] = prev;
     for (let k = 0; k < n; k++) {
       const f1 = fmin * Math.pow(fmax / fmin, (k + 1) / n);
       const end = Math.min(bins, Math.max(prev + 1, Math.round(f1 / hz)));
-      let m = 0;
-      for (let i = prev; i < end; i++) if (freq[i] > m) m = freq[i];
-      out[k] = Math.round(m / 255 * 100);
+      e[k + 1] = end;
       prev = end;
     }
-    barsCache = { ver: barsVer, n, arr: out };
+    edgesCache.set(key, e);
+    return e;
+  };
+  const computeBars = (n) => {
+    refreshFreq();
+    if (barsCache.ver !== barsVer) barsCache = { ver: barsVer, byN: new Map() };
+    const hit = barsCache.byN.get(n);
+    if (hit) return hit;
+    const e = barEdges(n), out = new Array(n);
+    for (let k = 0; k < n; k++) {
+      let m = 0;
+      for (let i = e[k], end = e[k + 1]; i < end; i++) if (freq[i] > m) m = freq[i];
+      out[k] = Math.round(m / 255 * 100);
+    }
+    barsCache.byN.set(n, out);
     return out;
+  };
+
+  // ---------- เอฟเฟกต์ตอนหยุด/เล่นต่อ: เฟดเสียง / ลดความเร็ว ----------
+  const getPitch = () => ('preservesPitch' in media ? media.preservesPitch : ('webkitPreservesPitch' in media ? media.webkitPreservesPitch : ('mozPreservesPitch' in media ? media.mozPreservesPitch : true)));
+  const setPitch = (v) => {
+    if ('preservesPitch' in media) media.preservesPitch = v;
+    else if ('webkitPreservesPitch' in media) media.webkitPreservesPitch = v;
+    else if ('mozPreservesPitch' in media) media.mozPreservesPitch = v;
+  };
+  const setFade = (v) => {
+    fx.level = v;
+    if (fadeGain) {
+      const t = actx.currentTime;
+      try { fadeGain.gain.cancelScheduledValues(t); fadeGain.gain.setTargetAtTime(v, t, 0.015); } catch (e) { fadeGain.gain.value = v; }
+    } else media.volume = Math.min(1, Math.max(0, userVol * v)); // ไม่มี Web Audio → เฟดด้วย media.volume แทน
+  };
+  const fxEnd = () => {
+    clearInterval(fx.timer);
+    if (fx.active && fx.useSlow) { media.playbackRate = fx.base; setPitch(fx.pitch); }
+    fx.active = false; fx.target = ''; fx.useSlow = false; fx.useFade = false;
+  };
+  const fxAbort = () => { // ยกเลิกเอฟเฟกต์ที่ค้างอยู่ทันที (stop / ปิดเอฟเฟกต์ / ปิดส่วนเสริม)
+    fx.tok++;
+    if (fx.active) fxEnd();
+    if (fx.level !== 1) setFade(1);
+  };
+  const fxRun = (toLevel, toRate, onDone) => { // ไล่ค่าจากปัจจุบันไปเป้าหมายตามเวลาจริง
+    clearInterval(fx.timer);
+    const tok = fx.tok, ms = fx.dur * 1000, t0 = performance.now(), l0 = fx.level, r0 = fx.rate;
+    const step = () => {
+      if (tok !== fx.tok) { clearInterval(fx.timer); return; }
+      const p = ms <= 0 ? 1 : Math.min(1, (performance.now() - t0) / ms);
+      if (fx.useFade) setFade(l0 + (toLevel - l0) * p);
+      if (fx.useSlow) { fx.rate = r0 + (toRate - r0) * p; media.playbackRate = Math.max(FX_MIN_RATE, fx.rate); }
+      if (p >= 1) { clearInterval(fx.timer); onDone(); }
+    };
+    fx.timer = setInterval(step, 25);
+    step();
+  };
+  const fxFlags = () => ({ fade: fx.mode === 'fade' || fx.mode === 'both', slow: fx.mode === 'slow' || fx.mode === 'both' });
+  const fxPrepare = (target, f) => { // ใช้ร่วมกันทั้งตอนหยุดและเล่นต่อ
+    fx.tok++;
+    const was = fx.active;
+    if (!was) { fx.base = media.playbackRate; fx.rate = fx.base; fx.pitch = getPitch(); }
+    else if (fx.useSlow && !f.slow) { media.playbackRate = fx.base; fx.rate = fx.base; setPitch(fx.pitch); } // เปลี่ยนโหมดกลางทาง
+    fx.active = true; fx.target = target; fx.gen = loadTok; fx.useFade = f.fade; fx.useSlow = f.slow;
+    if (f.fade) { try { ensureAnalyser(); resumeCtx(); } catch (e) { /* ใช้ media.volume แทน */ } }
+    else if (fx.level !== 1) setFade(1);
+    if (f.slow) setPitch(false); // ให้เสียงทุ้มลงตามความเร็วเหมือนเทปช้าลง
+    return was;
+  };
+  const fxPause = () => {
+    const f = fxFlags();
+    if (!(f.fade || f.slow) || !(fx.dur > 0)) { fxAbort(); media.pause(); return; }
+    if (fx.active && fx.target === 'pause') return; // กำลังหยุดอยู่
+    if (media.paused && !fx.active) return;
+    fxPrepare('pause', f);
+    fxRun(0, FX_MIN_RATE, () => {
+      if (fx.gen === loadTok) media.pause(); // ถ้าระหว่างนั้นเปลี่ยนเพลงแล้ว ไม่ไปหยุดเพลงใหม่
+      fxEnd();
+    });
+  };
+  const fxPlay = () => {
+    const start = () => {
+      const p = media.play();
+      if (p && p.catch) p.catch((e) => { if (e.name !== 'AbortError') lastError = String(e.message || e); });
+    };
+    const f = fxFlags();
+    if (!(f.fade || f.slow) || !(fx.dur > 0)) { fxAbort(); start(); return; }
+    if (fx.active && fx.target === 'play') return;
+    if (!media.paused && !fx.active) { start(); return; }
+    const reversing = fxPrepare('play', f); // เฟดออกยังไม่จบแล้วสั่งเล่น → ไล่กลับจากค่าปัจจุบัน
+    if (!reversing) {
+      if (f.fade) setFade(0);
+      if (f.slow) { fx.rate = FX_MIN_RATE; media.playbackRate = FX_MIN_RATE; }
+    }
+    if (media.paused) start();
+    fxRun(1, fx.base, () => { fxEnd(); });
+  };
+  // เล่นต่อด้วยวิธีอื่น (ปุ่มล็อกสกรีน / เปลี่ยนเพลง) หลังเฟดออกไปแล้ว → คืนเสียงให้ปกติ
+  media.addEventListener('play', () => { if (!fx.active && fx.level !== 1) setFade(1); });
+
+  // ---------- วิเคราะห์ทั้งเพลงล่วงหน้า (ความดัง + สเปกตรัมตามช่วงเวลา) ----------
+  // ถอดรหัสเสียงที่ 16 kHz แบบโมโน แล้วเก็บแค่ผลสรุปขนาดเล็ก (พลังงานทุก 20 ms + สเปกตรัม 128 แท่งทุก 50 ms) ทิ้งตัวเสียงทันที
+  const AN_SR = 16000, AN_N = 2048, AN_BS = 0.02, AN_HOP = 0.05, AN_BANDS = 128;
+  const AN_MAX_SEC = 900, AN_MAX_BYTES = 150 * 1024 * 1024;
+  const anStore = new Map(); // absPath → ผลวิเคราะห์ (เก็บไม่เกิน 3 เพลง)
+  let anTok = 0, anScaleMode = 'peak';
+  const anYield = () => new Promise((r) => setTimeout(r, 0));
+  const anFFT = (() => {
+    const N = AN_N, L = Math.round(Math.log2(N));
+    const cs = new Float32Array(N / 2), sn = new Float32Array(N / 2), rev = new Uint16Array(N), win = new Float32Array(N);
+    for (let i = 0; i < N / 2; i++) { cs[i] = Math.cos(2 * Math.PI * i / N); sn[i] = Math.sin(2 * Math.PI * i / N); }
+    for (let i = 0; i < N; i++) rev[i] = (rev[i >> 1] >> 1) | ((i & 1) << (L - 1));
+    for (let i = 0; i < N; i++) win[i] = 0.42 - 0.5 * Math.cos(2 * Math.PI * i / N) + 0.08 * Math.cos(4 * Math.PI * i / N); // Blackman แบบเดียวกับ AnalyserNode
+    const re = new Float32Array(N), im = new Float32Array(N);
+    return (x, start, mag) => {
+      for (let i = 0; i < N; i++) { const j = start + i; re[rev[i]] = (j >= 0 && j < x.length ? x[j] : 0) * win[i]; im[rev[i]] = 0; }
+      for (let size = 2; size <= N; size <<= 1) {
+        const half = size >> 1, step = N / size;
+        for (let i = 0; i < N; i += size) {
+          for (let j = i, k = 0; j < i + half; j++, k += step) {
+            const l = j + half;
+            const tr = re[l] * cs[k] + im[l] * sn[k], ti = im[l] * cs[k] - re[l] * sn[k];
+            re[l] = re[j] - tr; im[l] = im[j] - ti; re[j] += tr; im[j] += ti;
+          }
+        }
+      }
+      for (let k = 0; k < N / 2; k++) mag[k] = Math.sqrt(re[k] * re[k] + im[k] * im[k]) / N;
+    };
+  })();
+  const anEdges = (() => {
+    const hz = AN_SR / AN_N, bins = AN_N / 2, fmin = 40, fmax = Math.min(16000, AN_SR / 2);
+    const e = new Int32Array(AN_BANDS + 1);
+    let prev = Math.max(1, Math.round(fmin / hz));
+    e[0] = prev;
+    for (let k = 0; k < AN_BANDS; k++) {
+      const end = Math.min(bins, Math.max(prev + 1, Math.round(fmin * Math.pow(fmax / fmin, (k + 1) / AN_BANDS) / hz)));
+      e[k + 1] = end; prev = end;
+    }
+    return e;
+  })();
+  const anAnalyze = async (path) => {
+    const key = absPath(path);
+    const f = await getFile(path);
+    const sig = f.size + ':' + f.lastModified;
+    const old = anStore.get(key);
+    if (old && old.sig === sig) { anStore.delete(key); anStore.set(key, old); return; } // เคยวิเคราะห์แล้ว
+    if (f.size > AN_MAX_BYTES) throw new Error('ไฟล์ใหญ่เกิน 150 MB วิเคราะห์ไม่ได้');
+    if (key === curPath && isFinite(media.duration) && media.duration > AN_MAX_SEC) throw new Error('เพลงยาวเกิน 15 นาที ไม่วิเคราะห์ (กันหน่วยความจำเต็ม)');
+    const AC = window.OfflineAudioContext || window.webkitOfflineAudioContext;
+    if (!AC) throw new Error('เบราว์เซอร์นี้ไม่รองรับการวิเคราะห์เสียงล่วงหน้า');
+    const tok = ++anTok;
+    let buf;
+    try { buf = await new AC(1, 1, AN_SR).decodeAudioData(await f.arrayBuffer()); }
+    catch (e) { throw new Error('ถอดรหัสเสียงของไฟล์นี้ไม่ได้ (ไม่มีแทร็กเสียงหรือรูปแบบไม่รองรับ)'); }
+    if (tok !== anTok) return; // มีการสั่งวิเคราะห์ใหม่แทนแล้ว
+    if (buf.duration > AN_MAX_SEC) throw new Error('เพลงยาวเกิน 15 นาที ไม่วิเคราะห์ (กันหน่วยความจำเต็ม)');
+    const len = buf.length, ch = buf.numberOfChannels;
+    let mono = new Float32Array(len);
+    for (let c = 0; c < ch; c++) { const d = buf.getChannelData(c); for (let i = 0; i < len; i++) mono[i] += d[i] / ch; }
+    buf = null;
+    await anYield();
+    if (tok !== anTok) return;
+    const bs = Math.round(AN_SR * AN_BS), nb = Math.max(1, Math.ceil(len / bs)), prefix = new Float64Array(nb + 1);
+    for (let b = 0; b < nb; b++) {
+      const s0 = b * bs, s1 = Math.min(len, s0 + bs);
+      let e = 0;
+      for (let i = s0; i < s1; i++) e += mono[i] * mono[i];
+      prefix[b + 1] = prefix[b] + e / Math.max(1, s1 - s0); // ค่ากำลังสองเฉลี่ยของแต่ละบล็อก
+    }
+    let peak = 0; const w = 5; // หน้าต่าง 100 ms ที่ดังสุด ใช้เป็นตัวปรับสเกล
+    for (let i = 0; i + 1 <= nb; i++) { const j = Math.min(nb, i + w); const v = (prefix[j] - prefix[i]) / (j - i); if (v > peak) peak = v; }
+    const dur = len / AN_SR, nf = Math.max(1, Math.ceil(dur / AN_HOP)), spec = new Uint8Array(nf * AN_BANDS), mags = new Float32Array(AN_N / 2);
+    let tick = performance.now();
+    for (let fr = 0; fr < nf; fr++) {
+      anFFT(mono, Math.round(fr * AN_HOP * AN_SR) - AN_N / 2, mags);
+      for (let b = 0; b < AN_BANDS; b++) {
+        let m = 0;
+        for (let i = anEdges[b], end = anEdges[b + 1]; i < end; i++) if (mags[i] > m) m = mags[i];
+        const db = m > 1e-12 ? 20 * Math.log10(m) : -240; // ตามสูตรของ AnalyserNode (-100 ถึง -30 dB → 0-255)
+        const v = Math.floor(255 * (db + 100) / 70);
+        spec[fr * AN_BANDS + b] = v < 0 ? 0 : (v > 255 ? 255 : v);
+      }
+      if ((fr & 31) === 31 && performance.now() - tick > 12) { await anYield(); if (tok !== anTok) return; tick = performance.now(); }
+    }
+    mono = null;
+    anStore.delete(key);
+    anStore.set(key, { sig, dur, nb, prefix, peak: Math.sqrt(peak), nf, spec, seg: new Map() });
+    while (anStore.size > 3) anStore.delete(anStore.keys().next().value);
+  };
+  const anEntry = () => (curPath ? anStore.get(curPath) || null : null);
+  const anRms = (e, t0, t1) => {
+    const b0 = Math.max(0, Math.min(e.nb - 1, Math.floor(t0 / AN_BS)));
+    const b1 = Math.max(b0 + 1, Math.min(e.nb, Math.ceil(t1 / AN_BS)));
+    return Math.sqrt(Math.max(0, (e.prefix[b1] - e.prefix[b0]) / (b1 - b0)));
+  };
+  const anLevel = (v, mx) => (anScaleMode === 'peak' ? (mx > 0 ? Math.min(100, Math.round(v / mx * 100)) : 0) : Math.min(100, Math.round(v * 200)));
+  const anSegs = (e, n) => {
+    const key = n + anScaleMode;
+    let out = e.seg.get(key);
+    if (out) return out;
+    const raw = new Array(n); let mx = 0;
+    for (let k = 0; k < n; k++) { raw[k] = anRms(e, e.dur * k / n, e.dur * (k + 1) / n); if (raw[k] > mx) mx = raw[k]; }
+    out = raw.map((v) => anLevel(v, mx));
+    if (e.seg.size >= 8) e.seg.clear();
+    e.seg.set(key, out);
+    return out;
+  };
+  const anLoudAt = (e, sec) => anLevel(anRms(e, sec - 0.05, sec + 0.05), e.peak);
+  const anBars = (e, sec, n) => {
+    const f = Math.max(0, Math.min(e.nf - 1, Math.round(sec / AN_HOP))), base = f * AN_BANDS, out = new Array(n);
+    for (let k = 0; k < n; k++) {
+      const a = Math.floor(k * AN_BANDS / n), b = Math.max(a + 1, Math.floor((k + 1) * AN_BANDS / n));
+      let m = 0;
+      for (let i = a; i < b; i++) if (e.spec[base + i] > m) m = e.spec[base + i];
+      out[k] = Math.round(m / 255 * 100);
+    }
+    return out;
+  };
+
+  // ---------- ภาพใน costume (โหลดไว้ล่วงหน้าเหมือนฝากไว้ในแรม แล้วสลับ costume ไปแสดงภายหลัง) ----------
+  // costume ที่โหลดจะชื่อ ".image.<ชื่อไฟล์>" ลบเฉพาะชื่อขึ้นต้นแบบนี้ costume อื่นไม่ถูกแตะ
+  const IMG_PREFIX = '.image.';
+  let imgScale = 1, imgTok = 0;
+  const imgBusy = new Set();
+  const findCostume = (t, name) => t.getCostumes().findIndex((c) => c.name === name);
+  const imgLoadOne = async (t, fileName) => {
+    if (!fileName) throw new Error('ชื่อไฟล์ว่าง');
+    if (!renderer) throw new Error('โหลดภาพเข้า costume ไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
+    const name = IMG_PREFIX + fileName, bkey = t.id + '|' + name;
+    if (findCostume(t, name) >= 0 || imgBusy.has(bkey)) return false; // มีแล้ว/กำลังโหลดอยู่
+    imgBusy.add(bkey);
+    try {
+      const storage = runtime.storage;
+      if (!storage) throw new Error('ไม่พบระบบเก็บ asset ของโปรเจกต์');
+      const src = await decodeImage(await getFile(fileName));
+      const w = Math.max(1, Math.round(src.width * imgScale)), h = Math.max(1, Math.round(src.height * imgScale));
+      let cv = src;
+      if (w !== src.width || h !== src.height) {
+        cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+        const g = cv.getContext('2d');
+        g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+        g.drawImage(src, 0, 0, w, h);
+      }
+      const blob = await new Promise((res, rej) => cv.toBlob((b) => (b ? res(b) : rej(new Error('แปลงภาพไม่สำเร็จ'))), 'image/png'));
+      const data = new Uint8Array(await blob.arrayBuffer());
+      const asset = storage.createAsset(storage.AssetType.ImageBitmap, storage.DataFormat.PNG, data, null, true);
+      const md5ext = asset.assetId + '.' + asset.dataFormat;
+      const prev = t.currentCostume;
+      await vm.addCostume(md5ext, { name, asset, md5: md5ext, assetId: asset.assetId, dataFormat: asset.dataFormat, bitmapResolution: 2 }, t.id);
+      const idx = findCostume(t, name);
+      if (idx < 0) throw new Error('เพิ่ม costume ไม่สำเร็จ');
+      // addCostume ของ VM สลับไปแสดง costume ใหม่เอง → คืนให้ตัวละครแสดง costume เดิม (ถ้าระหว่างนั้นสคริปต์ไม่ได้เปลี่ยนเอง)
+      if (t.currentCostume === idx && prev !== idx) t.setCostume(prev);
+      // VM ตรึงบิตแมปไว้ที่ resolution 2 (แสดงเป็นครึ่งขนาด) → ตั้งสกินใหม่ให้แสดงเท่าขนาดภาพจริง ไม่ว่าจะย่อกี่เท่า
+      const c = t.getCostumes()[idx];
+      if (c && c.skinId != null && cv.width) {
+        try {
+          const res = cv.width / src.width;
+          cv.reusable = false;
+          renderer.updateBitmapSkin(c.skinId, cv, res, [src.width / 2, src.height / 2]);
+        } catch (e) { /* ใช้ขนาดที่ VM ตั้งให้ต่อไป */ }
+      }
+      return true;
+    } finally { imgBusy.delete(bkey); }
+  };
+  const imgDelete = (t, pred) => { // คืน { n: ลบกี่ภาพ, blocked: ลบไม่ได้เพราะเป็น costume สุดท้าย }
+    let n = 0, blocked = false;
+    const cs = t.getCostumes();
+    for (let i = cs.length - 1; i >= 0; i--) {
+      const c = cs[i];
+      if (!c.name.startsWith(IMG_PREFIX) || !pred(c)) continue;
+      const count = cs.length;
+      const del = t.deleteCostume(i); // คืน null ถ้าเหลือ costume เดียว
+      if (!del) { blocked = true; continue; }
+      for (const cl of t.sprite.clones) { // โคลนของตัวละครเดียวกันใช้รายการ costume ร่วมกัน → ปรับเลขที่แสดงอยู่ให้ตรง
+        if (cl === t) continue;
+        let cur = cl.currentCostume;
+        if (i === cur && i === count - 1) cur = i - 1; else if (i < cur) cur -= 1;
+        cl.setCostume(cur);
+      }
+      if (renderer && del.skinId != null) { try { renderer.destroySkin(del.skinId); } catch (e) { /* ignore */ } }
+      n++;
+    }
+    return { n, blocked };
+  };
+
+  // ---------- ซิงก์ภาพอัตโนมัติ: ดูลิสเป็นระยะ ถ้าเปลี่ยนจึงค่อยลบที่ไม่มี/เพิ่มที่ขาด (ไม่เปลี่ยน = แทบไม่ใช้แรง) ----------
+  const SYNC_POLL_MS = 250, SYNC_VERIFY_MS = 2000, SYNC_RETRY_MS = 10000;
+  const isy = { on: false, t: null, list: null, snap: null, desired: new Set(), dirty: false, running: false, timer: 0, lastVerify: 0, failed: new Map(), err: '', gen: 0 };
+  const syncNames = (list) => { const s = new Set(); for (const x of list.value) { const n = Cast.toString(x); if (n) s.add(n); } return s; };
+  const syncSame = (a, b) => { // เทียบแบบหยุดทันทีที่เจอต่าง ไม่คัดลอก/ไม่สร้างอะไรใหม่
+    if (!a || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  };
+  const syncStop = () => { isy.on = false; isy.gen++; clearInterval(isy.timer); isy.timer = 0; };
+  const syncRun = async () => {
+    if (isy.running) return;
+    isy.running = true;
+    const gen = isy.gen;
+    try {
+      while (isy.on && gen === isy.gen && isy.dirty) {
+        isy.dirty = false;
+        const t = isy.t;
+        if (!runtime.targets.includes(t)) { isy.err = 'ตัวละครปลายทางถูกลบแล้ว จึงหยุดซิงก์'; syncStop(); return; }
+        const want = isy.desired, have = new Set();
+        for (const c of t.getCostumes()) if (c.name.startsWith(IMG_PREFIX)) have.add(c.name.slice(IMG_PREFIX.length));
+        const drop = new Set();
+        for (const n of have) if (!want.has(n)) drop.add(IMG_PREFIX + n);
+        if (drop.size) imgDelete(t, (c) => drop.has(c.name)); // ลบก่อนเพิ่ม เพื่อคืนหน่วยความจำก่อน
+        const now = performance.now(), add = [];
+        for (const n of want) if (!have.has(n)) { const f = isy.failed.get(n); if (f === undefined || now - f > SYNC_RETRY_MS) add.push(n); }
+        let fail = 0, first = '';
+        for (const n of add) {
+          if (!isy.on || gen !== isy.gen || isy.dirty) break; // ลิสเปลี่ยนระหว่างทาง → วนคำนวณใหม่
+          try { await imgLoadOne(t, n); isy.failed.delete(n); } catch (e) { isy.failed.set(n, performance.now()); fail++; if (!first) first = n + ': ' + errMsg(e); }
+          await new Promise((r) => setTimeout(r, 0)); // ทีละภาพ คั่นด้วยการปล่อยเฟรม
+        }
+        if (!isy.dirty) isy.err = fail ? 'ซิงก์ภาพ: โหลดไม่สำเร็จ ' + fail + ' ไฟล์ (ไฟล์แรก: ' + first + ') จะลองใหม่ทุก 10 วินาที' : '';
+      }
+    } catch (e) { isy.err = errMsg(e); } finally { isy.running = false; }
+  };
+  const syncTick = () => {
+    if (!isy.on || document.hidden) return;
+    const v = isy.list.value;
+    if (!syncSame(isy.snap, v)) {
+      isy.snap = v.slice(); isy.desired = syncNames(isy.list);
+      for (const k of isy.failed.keys()) if (!isy.desired.has(k)) isy.failed.delete(k);
+      isy.dirty = true;
+    }
+    const n = performance.now();
+    if (!isy.running && n - isy.lastVerify > SYNC_VERIFY_MS) { isy.lastVerify = n; isy.dirty = true; } // ตรวจซ้ำเป็นครั้งคราว เผื่อมีคนลบ/แก้ costume เอง
+    if (isy.dirty && !isy.running) syncRun();
+  };
+  const syncStart = (list, t) => {
+    syncStop();
+    isy.on = true; isy.gen++; isy.list = list; isy.t = t; isy.snap = null; isy.desired = new Set();
+    isy.dirty = false; isy.failed.clear(); isy.err = ''; isy.lastVerify = 0;
+    isy.timer = setInterval(syncTick, SYNC_POLL_MS);
+    syncTick();
   };
 
   // ---------- เล่น / คิว ----------
@@ -699,6 +1060,7 @@
     wantFrames();
   };
   const stopAll = () => {
+    fxAbort();
     media.pause();
     try { media.currentTime = 0; } catch (e) { /* ยังไม่ได้โหลด */ }
     resetTargets();
@@ -732,6 +1094,207 @@
     destroyImageSkins();
     for (const c of urlCache.values()) URL.revokeObjectURL(c.url);
     if (coverUrl) URL.revokeObjectURL(coverUrl);
+  };
+
+  // ================= YouTube: ลงชื่อเข้า Google + เล่นเพลย์ลิสต์ (แยกจากเครื่องเล่นไฟล์ด้านบนทั้งหมด) =================
+  // ใช้ Google Identity Services (OAuth, สิทธิ์อ่านอย่างเดียว) + YouTube Data API v3 อ่านเพลย์ลิสต์
+  // และเล่นผ่านตัวเล่น YouTube IFrame (ไม่มีไฟล์เสียงให้ดึงมาเอง จึงใช้ visualizer/แสดงบนตัวละครกับเพลง YouTube ไม่ได้)
+  const YT_SCOPE = 'https://www.googleapis.com/auth/youtube.readonly';
+  const YT_LS_KEY = 'tw-fileaccess-yt-client-id';
+  let ytClientId = '', ytToken = '', ytExp = 0, ytAccount = '', ytErr = '';
+  try { ytClientId = localStorage.getItem(YT_LS_KEY) || ''; } catch (e) { /* ใช้ไม่ได้ ก็ตั้งใหม่ทุกครั้ง */ }
+  let ytPlaylists = [], ytQueue = [], ytIdx = -1, ytFails = 0, ytVol = 100, ytShown = true;
+  let ytPlayer = null, ytPlayerReady = false, ytPlayerP = null, ytApiP = null, ytGisP = null;
+  let ytDisposed = false;
+
+  const ytMsg = (e) => (e && e.message) || String(e);
+  const ytSafe = async (fn, fallback = '') => { try { ytErr = ''; return await fn(); } catch (e) { ytErr = ytMsg(e); return fallback; } };
+  const ytTry = (fn, fallback = '') => { try { return fn(); } catch (e) { ytErr = ytMsg(e); return fallback; } };
+  const ytSignedInNow = () => !!ytToken && Date.now() < ytExp - 30000;
+
+  const ytLoadScript = (src, ready, timeoutMs) => new Promise((res, rej) => {
+    if (ready()) return res();
+    const s = document.createElement('script');
+    const t = setTimeout(() => rej(new Error('โหลดสคริปต์จาก ' + new URL(src).host + ' นานเกินไป')), timeoutMs || 15000);
+    s.src = src; s.async = true;
+    s.onload = () => { clearTimeout(t); res(); };
+    s.onerror = () => { clearTimeout(t); rej(new Error('โหลดสคริปต์จาก ' + new URL(src).host + ' ไม่ได้ (ไม่มีอินเทอร์เน็ต หรือหน้าเว็บบล็อกไว้)')); };
+    document.head.appendChild(s);
+  });
+  const ytLoadGIS = () => ytGisP || (ytGisP = ytLoadScript('https://accounts.google.com/gsi/client',
+    () => !!(window.google && window.google.accounts && window.google.accounts.oauth2)).catch((e) => { ytGisP = null; throw e; }));
+
+  // ---------- บัญชี ----------
+  const ytClearAccount = () => { ytToken = ''; ytExp = 0; ytAccount = ''; };
+  const ytApi = async (path, params) => {
+    if (!ytToken) throw new Error('ยังไม่ได้ลงชื่อเข้า');
+    if (!ytSignedInNow()) { ytClearAccount(); throw new Error('การลงชื่อเข้าหมดอายุ (ประมาณ 1 ชั่วโมง) กรุณาลงชื่อเข้าใหม่'); }
+    const u = new URL('https://www.googleapis.com/youtube/v3/' + path);
+    for (const k in params) if (params[k] !== undefined && params[k] !== '') u.searchParams.set(k, params[k]);
+    const r = await fetch(u.href, { headers: { Authorization: 'Bearer ' + ytToken } });
+    if (!r.ok) {
+      let m = '';
+      try { const j = await r.json(); m = (j.error && j.error.message) || ''; } catch (e) { /* ไม่มีเนื้อหา */ }
+      if (r.status === 401) { ytClearAccount(); m = 'การลงชื่อเข้าใช้ไม่ได้แล้ว กรุณาลงชื่อเข้าใหม่'; }
+      else if (r.status === 403) m = (m ? m + ' — ' : '') + 'ตรวจว่าเปิด YouTube Data API v3 ในโปรเจกต์ Google Cloud แล้ว และเลือกสิทธิ์ครบ';
+      throw new Error('YouTube API ' + r.status + (m ? ': ' + m : ''));
+    }
+    return r.json();
+  };
+  const ytFetchAll = async (path, params, cap) => {
+    const out = []; let page = '';
+    do {
+      const j = await ytApi(path, Object.assign({}, params, { maxResults: 50, pageToken: page }));
+      for (const it of (j.items || [])) out.push(it);
+      page = j.nextPageToken || '';
+    } while (page && out.length < cap);
+    return out.slice(0, cap);
+  };
+  const ytSignIn = async () => {
+    if (!ytClientId) throw new Error('ยังไม่ได้ตั้ง Client ID (ใช้บล็อก "ตั้ง Google Client ID")');
+    await ytLoadGIS();
+    await new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error('รอการลงชื่อเข้านานเกินไป')), 180000);
+      const done = (fn, v) => { clearTimeout(t); fn(v); };
+      const tc = window.google.accounts.oauth2.initTokenClient({
+        client_id: ytClientId,
+        scope: YT_SCOPE,
+        callback: (r) => {
+          if (r && r.error) return done(rej, new Error('ลงชื่อเข้าไม่สำเร็จ: ' + (r.error_description || r.error)));
+          ytToken = r.access_token; ytExp = Date.now() + (Number(r.expires_in) || 3600) * 1000;
+          done(res);
+        },
+        error_callback: (e) => done(rej, new Error('ลงชื่อเข้าไม่สำเร็จ: ' + ((e && (e.type || e.message)) || 'หน้าต่างถูกปิดหรือถูกบล็อก') + ' (ต้องกดบล็อกนี้ด้วยตัวเอง ไม่ใช่ให้สคริปต์รันเอง)'))
+      });
+      tc.requestAccessToken({ prompt: 'select_account' });
+    });
+    ytAccount = '';
+    try { // ชื่อช่อง ใช้แสดงเฉยๆ ถ้าดึงไม่ได้ก็ไม่ถือว่าล้มเหลว
+      const j = await ytApi('channels', { part: 'snippet', mine: 'true' });
+      ytAccount = (j.items && j.items[0] && j.items[0].snippet && j.items[0].snippet.title) || '';
+    } catch (e) { /* ข้าม */ }
+  };
+  const ytStopPlayer = () => {
+    if (ytPlayer && ytPlayerReady) { try { ytPlayer.stopVideo(); } catch (e) { /* ignore */ } }
+  };
+  const ytSignOut = () => {
+    const tok = ytToken;
+    ytStopPlayer();
+    ytClearAccount(); ytPlaylists = []; ytQueue = []; ytIdx = -1; ytFails = 0;
+    if (tok && window.google && window.google.accounts && window.google.accounts.oauth2) {
+      try { window.google.accounts.oauth2.revoke(tok, () => {}); } catch (e) { /* ignore */ }
+    }
+  };
+
+  // ---------- เพลย์ลิสต์ ----------
+  const ytResolve = (ref) => {
+    const s = Cast.toString(ref).trim();
+    if (/^\d+$/.test(s)) {
+      const p = ytPlaylists[parseInt(s, 10) - 1];
+      if (!p) throw new Error('ไม่มีเพลย์ลิสต์ลำดับที่ ' + s + ' (สั่ง "โหลดรายการเพลย์ลิสต์ของฉัน" ก่อน แล้วดูลำดับจาก JSON)');
+      return p.id;
+    }
+    const byTitle = ytPlaylists.find((p) => p.title === s);
+    if (byTitle) return byTitle.id;
+    const m = s.match(/[?&]list=([\w-]+)/);
+    if (m) return m[1];
+    if (/^[\w-]{10,}$/.test(s)) return s;
+    throw new Error('ไม่รู้จักเพลย์ลิสต์: ' + (s || '(ว่าง)'));
+  };
+  const ytLoadPlaylists = async () => {
+    const items = await ytFetchAll('playlists', { part: 'snippet,contentDetails', mine: 'true' }, 200);
+    ytPlaylists = items.map((p) => ({ id: p.id, title: (p.snippet && p.snippet.title) || '', count: (p.contentDetails && p.contentDetails.itemCount) || 0 }));
+  };
+  const ytLoadPlaylist = async (ref) => {
+    const id = ytResolve(ref);
+    const items = await ytFetchAll('playlistItems', { part: 'snippet,contentDetails', playlistId: id }, 500);
+    const q = [];
+    for (const it of items) {
+      const sn = it.snippet || {};
+      const vid = (it.contentDetails && it.contentDetails.videoId) || (sn.resourceId && sn.resourceId.videoId);
+      if (!vid || sn.title === 'Deleted video' || sn.title === 'Private video') continue; // วิดีโอที่ถูกลบ/เข้าถึงไม่ได้
+      const th = sn.thumbnails && (sn.thumbnails.medium || sn.thumbnails.default || sn.thumbnails.high);
+      q.push({ id: vid, title: sn.title || '', channel: sn.videoOwnerChannelTitle || '', thumb: (th && th.url) || '' });
+    }
+    ytStopPlayer();
+    ytQueue = q; ytIdx = -1; ytFails = 0;
+  };
+
+  // ---------- ตัวเล่น (IFrame) ----------
+  const ytBox = document.createElement('div');
+  ytBox.style.cssText = 'position:fixed;right:12px;bottom:12px;width:320px;height:200px;z-index:2147483000;background:#000;border-radius:8px;overflow:hidden;box-shadow:0 2px 12px rgba(0,0,0,.5)';
+  const ytHost = document.createElement('div');
+  ytBox.appendChild(ytHost);
+  const ytApplyShown = () => { ytBox.style.transform = ytShown ? '' : 'translateX(150vw)'; };
+  const ytLoadApi = () => ytApiP || (ytApiP = new Promise((res, rej) => {
+    if (window.YT && window.YT.Player) return res();
+    const prev = window.onYouTubeIframeAPIReady;
+    const t = setTimeout(() => { ytApiP = null; rej(new Error('โหลดตัวเล่น YouTube นานเกินไป')); }, 15000);
+    window.onYouTubeIframeAPIReady = () => { clearTimeout(t); if (typeof prev === 'function') { try { prev(); } catch (e) { /* ignore */ } } res(); };
+    const s = document.createElement('script');
+    s.src = 'https://www.youtube.com/iframe_api';
+    s.onerror = () => { clearTimeout(t); ytApiP = null; rej(new Error('โหลดตัวเล่น YouTube ไม่ได้ (ไม่มีอินเทอร์เน็ต หรือหน้าเว็บบล็อกไว้)')); };
+    document.head.appendChild(s);
+  }));
+  const ytEnsurePlayer = () => ytPlayerP || (ytPlayerP = (async () => {
+    await ytLoadApi();
+    if (ytDisposed) throw new Error('ส่วนเสริมถูกโหลดใหม่แล้ว');
+    document.body.appendChild(ytBox);
+    ytApplyShown();
+    await new Promise((res, rej) => {
+      const t = setTimeout(() => rej(new Error('ตัวเล่น YouTube เริ่มทำงานไม่สำเร็จ (timeout)')), 15000);
+      ytPlayer = new window.YT.Player(ytHost, {
+        width: '100%', height: '100%',
+        playerVars: { playsinline: 1, rel: 0, enablejsapi: 1, origin: location.origin },
+        events: {
+          onReady: () => { clearTimeout(t); ytPlayerReady = true; try { ytPlayer.setVolume(ytVol); } catch (e) { /* ignore */ } res(); },
+          onStateChange: (ev) => ytOnState(ev.data),
+          onError: (ev) => ytOnError(ev.data)
+        }
+      });
+    });
+    return ytPlayer;
+  })().catch((e) => { ytPlayerP = null; ytPlayer = null; ytPlayerReady = false; ytBox.remove(); throw e; }));
+  const YT_ERRORS = { 2: 'พารามิเตอร์ไม่ถูกต้อง', 5: 'ตัวเล่นผิดพลาด', 100: 'ไม่พบวิดีโอ/เป็นส่วนตัว', 101: 'เจ้าของไม่อนุญาตให้ฝัง', 150: 'เจ้าของไม่อนุญาตให้ฝัง', 153: 'ไม่มี referrer (หน้าเว็บส่งต้นทางไม่ได้)' };
+  const ytPlayIdx = async (i) => {
+    const it = ytQueue[i];
+    if (!it) return;
+    const p = await ytEnsurePlayer();
+    ytIdx = i;
+    media.pause(); // ไม่ให้เสียงจากเครื่องเล่นไฟล์ซ้อนกับ YouTube
+    p.loadVideoById(it.id);
+  };
+  const ytGo = (i) => ytPlayIdx(i).catch((e) => { ytErr = ytMsg(e); });
+  const ytOnState = (s) => {
+    if (s === 1) ytFails = 0;
+    if (s === 0 && ytIdx + 1 < ytQueue.length) ytGo(ytIdx + 1); // จบเพลง → เพลงถัดไป
+  };
+  const ytOnError = (code) => {
+    const it = ytQueue[ytIdx];
+    ytErr = 'เล่นเพลงนี้ไม่ได้' + (it ? ' "' + it.title + '"' : '') + ' (' + (YT_ERRORS[code] || 'รหัส ' + code) + ')';
+    ytFails++;
+    if (ytFails < ytQueue.length && ytIdx + 1 < ytQueue.length) ytGo(ytIdx + 1); // ข้ามเพลงเสีย
+  };
+  const ytPause = () => { if (ytPlayer && ytPlayerReady) { try { ytPlayer.pauseVideo(); } catch (e) { /* ignore */ } } };
+  const ytOnStop = () => ytPause();
+  runtime.on('PROJECT_STOP_ALL', ytOnStop);
+  runtime.on('PROJECT_START', ytOnStop);
+
+  const ytDispose = () => {
+    ytDisposed = true;
+    const off = runtime.off || runtime.removeListener;
+    if (off) { off.call(runtime, 'PROJECT_STOP_ALL', ytOnStop); off.call(runtime, 'PROJECT_START', ytOnStop); }
+    if (ytPlayer) { try { ytPlayer.destroy(); } catch (e) { /* ignore */ } }
+    ytBox.remove();
+    ytClearAccount();
+  };
+  const prevDispose = window.__twFileAccessDispose;
+  window.__twFileAccessDispose = () => { try { ytDispose(); } catch (e) { /* ignore */ } if (prevDispose) prevDispose(); };
+
+  const prevDispose2 = window.__twFileAccessDispose;
+  window.__twFileAccessDispose = () => {
+    try { fxAbort(); anTok++; imgTok++; syncStop(); if (actx) actx.close().catch(() => {}); } catch (e) { /* ignore */ }
+    if (prevDispose2) prevDispose2();
   };
 
   // ---------- extension ----------
@@ -828,13 +1391,73 @@
           { opcode: 'pipAuto', blockType: BC, text: 'เข้า PiP อัตโนมัติเมื่อสลับแอป [MODE]', arguments: { MODE: { type: AS, menu: 'onoff', defaultValue: 'on' } } },
 
           { blockType: Scratch.BlockType.LABEL, text: 'จัดการลิส' },
-          { opcode: 'sortList', blockType: BC, text: 'จัดเรียงข้อมูลในลิส [LIST] ด้วย [MODE]', arguments: { LIST: { type: AS, menu: 'lists' }, MODE: { type: AS, menu: 'sortModes', defaultValue: 'az' } } }
+          { opcode: 'sortList', blockType: BC, text: 'จัดเรียงข้อมูลในลิส [LIST] ด้วย [MODE]', arguments: { LIST: { type: AS, menu: 'lists' }, MODE: { type: AS, menu: 'sortModes', defaultValue: 'az' } } },
+
+          { blockType: Scratch.BlockType.LABEL, text: 'เอฟเฟกต์ตอนหยุด/เล่นต่อ' },
+          { opcode: 'playerFx', blockType: BC, text: 'ตั้งเอฟเฟกต์ตอนหยุด/เล่นต่อเป็น [MODE] นาน [SEC] วินาที', arguments: { MODE: { type: AS, menu: 'fxModes', defaultValue: 'fade' }, SEC: { type: AN, defaultValue: 0.5 } } },
+
+          { blockType: Scratch.BlockType.LABEL, text: 'ความดัง/ค่าแท่งตามช่วงเวลาของเพลง (ทำหลอดความคืบหน้า)' },
+          { opcode: 'analyzeTrack', blockType: BC, text: 'วิเคราะห์ความดังของเพลงที่โหลดอยู่' },
+          { opcode: 'analyzedReady', blockType: BB, text: 'วิเคราะห์เพลงนี้เสร็จแล้ว?' },
+          { opcode: 'analyzeScale', blockType: BC, text: 'ตั้งสเกลความดังเป็น [MODE]', arguments: { MODE: { type: AS, menu: 'anScales', defaultValue: 'peak' } } },
+          { opcode: 'loudSeg', blockType: BR, text: 'ความดังช่วงที่ [I] จาก [N] ส่วนของเพลง (0-100)', arguments: { I: { type: AN, defaultValue: 1 }, N: { type: AN, defaultValue: 50 } } },
+          { opcode: 'loudJSON', blockType: BR, text: 'ความดังทุกส่วน แบ่งเพลงเป็น [N] ส่วน (JSON)', arguments: { N: { type: AN, defaultValue: 50 } } },
+          { opcode: 'loudAt', blockType: BR, text: 'ความดังที่วินาทีที่ [SEC] (0-100)', arguments: { SEC: { type: AN, defaultValue: 0 } } },
+          { opcode: 'barAt', blockType: BR, text: 'ค่าแท่งที่ [I] จาก [N] แท่ง ที่วินาทีที่ [SEC] (0-100)', arguments: { I: { type: AN, defaultValue: 1 }, N: { type: AN, defaultValue: 32 }, SEC: { type: AN, defaultValue: 0 } } },
+          { opcode: 'barsAtJSON', blockType: BR, text: 'ค่าทุกแท่ง [N] แท่ง ที่วินาทีที่ [SEC] (JSON)', arguments: { N: { type: AN, defaultValue: 32 }, SEC: { type: AN, defaultValue: 0 } } },
+
+          { blockType: Scratch.BlockType.LABEL, text: 'ภาพใน costume (โหลดไว้ล่วงหน้า)' },
+          { opcode: 'imgSetRes', blockType: BC, text: 'ตั้งความละเอียดภาพที่โหลด [S] (0.0-1.0)', arguments: { S: { type: AN, defaultValue: 0.5 } } },
+          { opcode: 'imgLoad', blockType: BC, text: 'โหลดภาพ [NAME] เข้า costume ของ [TARGET]', arguments: { NAME: { type: AS, defaultValue: 'cover.jpg' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgLoadList', blockType: BC, text: 'โหลดภาพตามลิส [LIST] เข้า costume ของ [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgCount', blockType: BR, text: 'จำนวนภาพที่โหลดไว้ใน [TARGET]', arguments: { TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgHas', blockType: BB, text: 'ภาพ [NAME] โหลดไว้ใน [TARGET] แล้ว?', arguments: { NAME: { type: AS, defaultValue: 'cover.jpg' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgRemove', blockType: BC, text: 'ลบภาพ [NAME] ที่โหลดไว้จาก [TARGET]', arguments: { NAME: { type: AS, defaultValue: 'cover.jpg' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgRemoveList', blockType: BC, text: 'ลบภาพตามลิส [LIST] ที่โหลดไว้จาก [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgRemoveAll', blockType: BC, text: 'ลบภาพที่โหลดไว้ทั้งหมดจาก [TARGET]', arguments: { TARGET: { type: AS, menu: 'targetsAll' } } },
+          { opcode: 'imgSyncOn', blockType: BC, text: 'เปิดซิงก์ภาพอัตโนมัติ: ลิส [LIST] → costume ของ [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgSyncOff', blockType: BC, text: 'ปิดซิงก์ภาพอัตโนมัติ' },
+          { opcode: 'imgSyncActive', blockType: BB, text: 'ซิงก์ภาพอัตโนมัติเปิดอยู่?' },
+          { opcode: 'imgSyncBusy', blockType: BB, text: 'ซิงก์ภาพกำลังโหลด/ลบอยู่?' },
+          { opcode: 'imgSyncError', blockType: BR, text: 'ข้อผิดพลาดการซิงก์ภาพ' },
+
+
+          { blockType: Scratch.BlockType.LABEL, text: 'YouTube (ลงชื่อเข้า + เพลย์ลิสต์)' },
+          { opcode: 'ytSetClientId', blockType: BC, text: 'ตั้ง Google Client ID เป็น [ID]', arguments: { ID: { type: AS, defaultValue: 'xxxx.apps.googleusercontent.com' } } },
+          { opcode: 'ytSignIn', blockType: BC, text: 'ลงชื่อเข้า Google (YouTube)' },
+          { opcode: 'ytSignOut', blockType: BC, text: 'ลงชื่อออก (YouTube)' },
+          { opcode: 'ytSignedIn', blockType: BB, text: 'ลงชื่อเข้า YouTube อยู่?' },
+          { opcode: 'ytAccountName', blockType: BR, text: 'ชื่อบัญชี YouTube' },
+          { opcode: 'ytLoadPlaylists', blockType: BC, text: 'โหลดรายการเพลย์ลิสต์ของฉัน' },
+          { opcode: 'ytPlaylistsJSON', blockType: BR, text: 'รายการเพลย์ลิสต์ของฉัน (JSON)' },
+          { opcode: 'ytLoadPlaylist', blockType: BC, text: 'โหลดเพลย์ลิสต์ [PL] (ลำดับ/ชื่อ/ID/ลิงก์)', arguments: { PL: { type: AS, defaultValue: '1' } } },
+          { opcode: 'ytQueueJSON', blockType: BR, text: 'รายการเพลงในเพลย์ลิสต์ (JSON)' },
+          { opcode: 'ytPlayItem', blockType: BC, text: 'เล่นเพลงลำดับที่ [N] (YouTube)', arguments: { N: { type: AN, defaultValue: 1 } } },
+          { opcode: 'ytPlay', blockType: BC, text: 'เล่น/เล่นต่อ (YouTube)' },
+          { opcode: 'ytPause', blockType: BC, text: 'หยุดชั่วคราว (YouTube)' },
+          { opcode: 'ytNext', blockType: BC, text: 'เพลงถัดไป (YouTube)' },
+          { opcode: 'ytPrev', blockType: BC, text: 'เพลงก่อนหน้า (YouTube)' },
+          { opcode: 'ytSeek', blockType: BC, text: 'ข้ามไปวินาทีที่ [SEC] (YouTube)', arguments: { SEC: { type: AN, defaultValue: 0 } } },
+          { opcode: 'ytVolume', blockType: BC, text: 'ตั้งระดับเสียง YouTube เป็น [VOL] %', arguments: { VOL: { type: AN, defaultValue: 100 } } },
+          { opcode: 'ytShowPlayer', blockType: BC, text: 'แสดงตัวเล่น YouTube [MODE]', arguments: { MODE: { type: AS, menu: 'onoff', defaultValue: 'on' } } },
+          { opcode: 'ytTitle', blockType: BR, text: 'ชื่อเพลง (YouTube)' },
+          { opcode: 'ytChannel', blockType: BR, text: 'ช่องของเพลง (YouTube)' },
+          { opcode: 'ytThumbnail', blockType: BR, text: 'ลิงก์ภาพปก (YouTube)' },
+          { opcode: 'ytTime', blockType: BR, text: 'เวลาที่เล่นอยู่ (วินาที, YouTube)' },
+          { opcode: 'ytDuration', blockType: BR, text: 'ความยาวเพลง (วินาที, YouTube)' },
+          { opcode: 'ytPlaying', blockType: BB, text: 'YouTube กำลังเล่นอยู่?' },
+          { opcode: 'ytIndex', blockType: BR, text: 'ลำดับเพลงที่เล่น (YouTube)' },
+          { opcode: 'ytLength', blockType: BR, text: 'จำนวนเพลงในเพลย์ลิสต์' },
+          { opcode: 'ytError', blockType: BR, text: 'ข้อผิดพลาดล่าสุด (YouTube)' }
         ],
         menus: {
           tags: { acceptReporters: true, items: ['title', 'artist', 'album', 'year', 'track', 'genre'] },
           loopModes: { acceptReporters: false, items: [{ text: 'ไม่วน', value: 'off' }, { text: 'วนเพลงเดียว', value: 'one' }, { text: 'วนทั้งคิว', value: 'all' }] },
           sizeAttr: { acceptReporters: false, items: [{ text: 'กว้าง', value: 'width' }, { text: 'สูง', value: 'height' }] },
           onoff: { acceptReporters: false, items: [{ text: 'เปิด', value: 'on' }, { text: 'ปิด', value: 'off' }] },
+          fxModes: { acceptReporters: false, items: [{ text: 'ปิด', value: 'off' }, { text: 'เฟดเสียง', value: 'fade' }, { text: 'ลดความเร็ว', value: 'slow' }, { text: 'เฟดเสียง + ลดความเร็ว', value: 'both' }] },
+          anScales: { acceptReporters: false, items: [{ text: 'ปรับให้ส่วนที่ดังสุดของเพลง = 100', value: 'peak' }, { text: 'ตามจริง (เหมือนระดับเสียงรวม)', value: 'abs' }] },
+          targetsAll: { acceptReporters: true, items: 'getTargetsAll' },
           targets: { acceptReporters: true, items: 'getTargets' },
           lists: { acceptReporters: false, items: 'getLists' },
           sortModes: { acceptReporters: false, items: [{ text: 'ใหม่→เก่า', value: 'newold' }, { text: 'เก่า→ใหม่', value: 'oldnew' }, { text: 'วันที่แก้ไขไฟล์', value: 'modified' }, { text: 'A-Z', value: 'az' }, { text: 'Z-A', value: 'za' }, { text: 'สุ่ม', value: 'random' }] }
@@ -1000,23 +1623,28 @@
       return trySync(() => {
         if (!media.src) throw new Error('ยังไม่ได้โหลดไฟล์เข้าเครื่องเล่น');
         resumeCtx();
-        const p = media.play();
-        if (p && p.catch) p.catch((e) => { if (e.name !== 'AbortError') lastError = String(e.message || e); });
+        fxPlay(); // ถ้าตั้งเอฟเฟกต์ไว้จะเฟด/ไล่ความเร็วขึ้น ไม่ตั้งก็เล่นทันทีเหมือนเดิม
         wantFrames();
       });
     }
-    playerPause() { media.pause(); }
-    playerStop() { media.pause(); if (media.src) media.currentTime = 0; }
+    playerPause() { fxPause(); }
+    playerStop() { fxAbort(); media.pause(); if (media.src) media.currentTime = 0; }
     playerSeek(a) { const t = Cast.toNumber(a.SEC); if (media.src && isFinite(t)) media.currentTime = Math.max(0, t); }
-    playerVolume(a) { media.volume = Math.min(1, Math.max(0, Cast.toNumber(a.VOL) / 100)); }
-    playerRate(a) { media.playbackRate = Math.min(16, Math.max(0.0625, Cast.toNumber(a.RATE) || 1)); }
+    playerVolume(a) {
+      userVol = Math.min(1, Math.max(0, Cast.toNumber(a.VOL) / 100));
+      if (userGain) userGain.gain.value = userVol; else media.volume = userVol * fx.level; // มีกราฟเสียงแล้ว → ปรับหลัง analyser เพื่อไม่ให้ visualizer ผันตาม
+    }
+    playerRate(a) {
+      const v = Math.min(16, Math.max(0.0625, Cast.toNumber(a.RATE) || 1));
+      if (fx.active) fx.base = v; else media.playbackRate = v; // ระหว่างเอฟเฟกต์ให้เป็นความเร็วปลายทางที่จะกลับไปหา
+    }
     playerLoopMode(a) {
       loopMode = ['off', 'one', 'all'].includes(a.MODE) ? a.MODE : 'off';
       media.loop = loopMode === 'one';
     }
     playerTime() { return media.currentTime || 0; }
     playerDuration() { return isFinite(media.duration) ? media.duration : 0; }
-    playerPlaying() { return !media.paused && !media.ended; }
+    playerPlaying() { return !media.paused && !media.ended && !(fx.active && fx.target === 'pause'); }
     playerPath() { return curPath; }
     playerHasVideo() { return media.videoWidth > 0; }
     playerVideoSize(a) { return a.ATTR === 'height' ? media.videoHeight : media.videoWidth; }
@@ -1173,9 +1801,12 @@
     visLevel() {
       try {
         refreshWave();
-        let sum = 0;
-        for (let i = 0; i < wave.length; i++) { const v = (wave[i] - 128) / 128; sum += v * v; }
-        return Math.min(100, Math.round(Math.sqrt(sum / wave.length) * 200));
+        if (levelCache.t !== waveT) { // คำนวณใหม่เฉพาะเมื่อมีข้อมูลคลื่นใหม่ (เรียกซ้ำหลายครั้งในเฟรมเดียวไม่เสียแรง)
+          let sum = 0;
+          for (let i = 0; i < wave.length; i++) { const v = (wave[i] - 128) / 128; sum += v * v; }
+          levelCache = { t: waveT, v: Math.min(100, Math.round(Math.sqrt(sum / wave.length) * 200)) };
+        }
+        return levelCache.v;
       } catch (e) { lastError = String(e.message || e); return 0; }
     }
     visWaveJSON(a) {
@@ -1212,6 +1843,185 @@
         } : null);
       } catch (e) { /* เบราว์เซอร์ไม่รองรับ action นี้ */ }
     }
+
+    // ----- เอฟเฟกต์ตอนหยุด/เล่นต่อ -----
+    playerFx(a) {
+      const m = ['off', 'fade', 'slow', 'both'].includes(a.MODE) ? a.MODE : 'off';
+      const d = Math.min(10, Math.max(0, Cast.toNumber(a.SEC) || 0));
+      const wasPausing = fx.active && fx.target === 'pause';
+      fx.mode = m; fx.dur = d;
+      if (m === 'off' || d <= 0) { fxAbort(); if (wasPausing) media.pause(); } // ปิดระหว่างกำลังเฟดออก → หยุดให้จบทันที
+    }
+
+    // ----- ความดัง/ค่าแท่งตามช่วงเวลา -----
+    analyzeTrack() {
+      return safe(async () => {
+        if (!curPath) throw new Error('ยังไม่ได้โหลดไฟล์เข้าเครื่องเล่น');
+        await anAnalyze(curPath);
+      });
+    }
+    analyzedReady() { return !!anEntry(); }
+    analyzeScale(a) { anScaleMode = a.MODE === 'abs' ? 'abs' : 'peak'; }
+    loudSeg(a) {
+      const e = anEntry();
+      if (!e) return 0;
+      const n = clampInt(a.N, 1, 1000), i = clampInt(a.I, 1, n);
+      return anSegs(e, n)[i - 1];
+    }
+    loudJSON(a) {
+      const e = anEntry();
+      return e ? JSON.stringify(anSegs(e, clampInt(a.N, 1, 1000))) : '[]';
+    }
+    loudAt(a) {
+      const e = anEntry();
+      return e ? anLoudAt(e, Cast.toNumber(a.SEC)) : 0;
+    }
+    barAt(a) {
+      const e = anEntry();
+      if (!e) return 0;
+      const n = clampInt(a.N, 1, 128), i = clampInt(a.I, 1, n);
+      return anBars(e, Cast.toNumber(a.SEC), n)[i - 1];
+    }
+    barsAtJSON(a) {
+      const e = anEntry();
+      return e ? JSON.stringify(anBars(e, Cast.toNumber(a.SEC), clampInt(a.N, 1, 128))) : '[]';
+    }
+
+    // ----- ภาพใน costume -----
+    getTargetsAll() { return [{ text: 'ทุกตัวละคร', value: '_all_' }].concat(this.getTargets()); }
+    imgSetRes(a) { imgScale = Math.min(1, Math.max(0.01, Cast.toNumber(a.S) || 0)); }
+    imgLoad(a, util) {
+      let t;
+      try { t = this._target(a.TARGET, util); } catch (e) { lastError = errMsg(e); return; }
+      return safe(async () => { await imgLoadOne(t, Cast.toString(a.NAME)); });
+    }
+    imgLoadList(a, util) {
+      let t, names;
+      try {
+        t = this._target(a.TARGET, util);
+        names = this._findList(a.LIST, util).value.map((x) => Cast.toString(x));
+      } catch (e) { lastError = errMsg(e); return; }
+      return safe(async () => {
+        const tok = imgTok;
+        let fail = 0, first = '';
+        for (const n of names) {
+          if (tok !== imgTok) break; // ถูกสั่งลบทั้งหมดระหว่างโหลด → เลิกโหลดต่อ
+          try { await imgLoadOne(t, n); } catch (e) { fail++; if (!first) first = n + ': ' + errMsg(e); }
+          await new Promise((r) => setTimeout(r, 0)); // ปล่อยให้เฟรมอื่นทำงานคั่น
+        }
+        if (fail) throw new Error('โหลดภาพไม่สำเร็จ ' + fail + ' ไฟล์ (ไฟล์แรก: ' + first + ')');
+      });
+    }
+    imgCount(a, util) {
+      return trySync(() => this._target(a.TARGET, util).getCostumes().filter((c) => c.name.startsWith(IMG_PREFIX)).length) || 0;
+    }
+    imgHas(a, util) {
+      return !!trySync(() => findCostume(this._target(a.TARGET, util), IMG_PREFIX + Cast.toString(a.NAME)) >= 0);
+    }
+    _imgRemoved(r) { if (r.blocked) lastError = 'เหลือ costume สุดท้ายไว้ ลบไม่ได้ (ตัวละครต้องมีอย่างน้อย 1 costume)'; }
+    imgRemove(a, util) {
+      return trySync(() => {
+        const name = IMG_PREFIX + Cast.toString(a.NAME);
+        this._imgRemoved(imgDelete(this._target(a.TARGET, util), (c) => c.name === name));
+      });
+    }
+    imgRemoveList(a, util) {
+      return trySync(() => {
+        const t = this._target(a.TARGET, util);
+        const names = new Set(this._findList(a.LIST, util).value.map((x) => IMG_PREFIX + Cast.toString(x)));
+        this._imgRemoved(imgDelete(t, (c) => names.has(c.name)));
+      });
+    }
+    imgRemoveAll(a, util) {
+      return trySync(() => {
+        imgTok++; // เลิกการโหลดที่ค้างอยู่ด้วย
+        const ts = a.TARGET === '_all_' ? runtime.targets.filter((t) => t.isOriginal && !t.isStage) : [this._target(a.TARGET, util)];
+        for (const t of ts) this._imgRemoved(imgDelete(t, () => true));
+      });
+    }
+
+    // ----- ซิงก์ภาพอัตโนมัติ -----
+    imgSyncOn(a, util) {
+      return trySync(() => { syncStart(this._findList(a.LIST, util), this._target(a.TARGET, util)); });
+    }
+    imgSyncOff() { syncStop(); }
+    imgSyncActive() { return isy.on; }
+    imgSyncBusy() { return isy.on && isy.running; }
+    imgSyncError() { return isy.err; }
+
+    // ----- YouTube -----
+    ytSetClientId(a) {
+      return ytTry(() => {
+        ytErr = '';
+        const id = Cast.toString(a.ID).trim();
+        if (!/^[\w.-]+\.apps\.googleusercontent\.com$/.test(id)) throw new Error('Client ID ไม่ถูกต้อง (ต้องลงท้ายด้วย .apps.googleusercontent.com)');
+        if (id !== ytClientId) { ytStopPlayer(); ytClearAccount(); ytPlaylists = []; ytQueue = []; ytIdx = -1; }
+        ytClientId = id;
+        try { localStorage.setItem(YT_LS_KEY, id); } catch (e) { /* จำไม่ได้ ก็ต้องตั้งใหม่ครั้งหน้า */ }
+      });
+    }
+    ytSignIn() { return ytSafe(ytSignIn); }
+    ytSignOut() { return ytTry(() => { ytErr = ''; ytSignOut(); }); }
+    ytSignedIn() { return ytSignedInNow(); }
+    ytAccountName() { return ytSignedInNow() ? (ytAccount || 'บัญชี Google') : ''; }
+    ytLoadPlaylists() { return ytSafe(ytLoadPlaylists); }
+    ytPlaylistsJSON() { return JSON.stringify(ytPlaylists.map((p, i) => ({ n: i + 1, title: p.title, count: p.count, id: p.id }))); }
+    ytLoadPlaylist(a) { return ytSafe(() => ytLoadPlaylist(a.PL)); }
+    ytQueueJSON() { return JSON.stringify(ytQueue.map((q, i) => ({ n: i + 1, title: q.title, channel: q.channel, id: q.id }))); }
+    ytPlayItem(a) {
+      return ytSafe(async () => {
+        if (!ytQueue.length) throw new Error('ยังไม่ได้โหลดเพลย์ลิสต์');
+        const n = Math.floor(Cast.toNumber(a.N));
+        if (!(n >= 1 && n <= ytQueue.length)) throw new Error('ไม่มีเพลงลำดับที่ ' + Cast.toString(a.N) + ' (มี ' + ytQueue.length + ' เพลง)');
+        ytFails = 0;
+        await ytPlayIdx(n - 1);
+      });
+    }
+    ytPlay() {
+      return ytSafe(async () => {
+        if (ytPlayer && ytPlayerReady && ytIdx >= 0) { media.pause(); ytPlayer.playVideo(); return; }
+        if (!ytQueue.length) throw new Error('ยังไม่ได้โหลดเพลย์ลิสต์');
+        ytFails = 0;
+        await ytPlayIdx(Math.max(0, ytIdx));
+      });
+    }
+    ytPause() { return ytTry(() => { ytPause(); }); }
+    ytNext() {
+      return ytSafe(async () => {
+        if (!ytQueue.length) throw new Error('ยังไม่ได้โหลดเพลย์ลิสต์');
+        if (ytIdx + 1 < ytQueue.length) { ytFails = 0; await ytPlayIdx(ytIdx + 1); }
+      });
+    }
+    ytPrev() {
+      return ytSafe(async () => {
+        if (!ytQueue.length) throw new Error('ยังไม่ได้โหลดเพลย์ลิสต์');
+        if (ytPlayerReady && ytPlayer.getCurrentTime() > 3) { ytPlayer.seekTo(0, true); return; }
+        ytFails = 0;
+        if (ytIdx > 0) await ytPlayIdx(ytIdx - 1); else if (ytPlayerReady) ytPlayer.seekTo(0, true);
+      });
+    }
+    ytSeek(a) {
+      return ytTry(() => {
+        const t = Cast.toNumber(a.SEC);
+        if (ytPlayerReady && isFinite(t)) ytPlayer.seekTo(Math.max(0, t), true);
+      });
+    }
+    ytVolume(a) {
+      return ytTry(() => {
+        ytVol = Math.min(100, Math.max(0, Math.round(Cast.toNumber(a.VOL)) || 0));
+        if (ytPlayerReady) ytPlayer.setVolume(ytVol);
+      });
+    }
+    ytShowPlayer(a) { ytShown = a.MODE !== 'off'; ytApplyShown(); }
+    ytTitle() { return ytQueue[ytIdx] ? ytQueue[ytIdx].title : ''; }
+    ytChannel() { return ytQueue[ytIdx] ? ytQueue[ytIdx].channel : ''; }
+    ytThumbnail() { return ytQueue[ytIdx] ? ytQueue[ytIdx].thumb : ''; }
+    ytTime() { try { return ytPlayerReady ? ytPlayer.getCurrentTime() || 0 : 0; } catch (e) { return 0; } }
+    ytDuration() { try { return ytPlayerReady ? ytPlayer.getDuration() || 0 : 0; } catch (e) { return 0; } }
+    ytPlaying() { try { return ytPlayerReady && ytPlayer.getPlayerState() === 1; } catch (e) { return false; } }
+    ytIndex() { return ytIdx + 1; }
+    ytLength() { return ytQueue.length; }
+    ytError() { return ytErr; }
   }
 
   Scratch.extensions.register(new FileAccess());
