@@ -903,6 +903,43 @@
   let imgScale = 1, imgTok = 0;
   const imgBusy = new Set();
   const findCostume = (t, name) => t.getCostumes().findIndex((c) => c.name === name);
+  // แหล่งภาพของแต่ละไฟล์ในลิส: ไฟล์ภาพ → ใช้ตรงๆ / เพลง → ภาพปกใน ID3 (ตัวเดียวกับบล็อก "ภาพปก (thumbnail)")
+  // วิดีโอที่ไม่มีภาพปก → ใช้เฟรมช่วงต้นเรื่อง / ไม่มีอะไรเลย → แจ้งว่าไม่มีภาพปก (ไม่ลองซ้ำ)
+  const IMAGE_EXT = /\.(jpe?g|png|gif|webp|bmp|svg|avif|ico)$/i, VIDEO_EXT = /\.(mp4|m4v|mov|webm|mkv|ogv|avi)$/i;
+  const noCoverError = () => { const e = new Error('ไม่พบภาพปกในไฟล์นี้ (ไม่ใช่ไฟล์ภาพ ไม่มีภาพปกฝังอยู่ และไม่ใช่วิดีโอ)'); e.noCover = true; return e; };
+  const grabFrame = async (file) => { // ดึงเฟรมเดียวจากวิดีโอ แล้วทิ้งตัวเล่นทันที
+    const url = URL.createObjectURL(file);
+    const v = document.createElement('video');
+    try {
+      v.muted = true; v.preload = 'auto'; v.playsInline = true;
+      await new Promise((res, rej) => {
+        const t = setTimeout(() => rej(new Error('อ่านวิดีโอนานเกินไป')), 15000);
+        v.addEventListener('loadedmetadata', () => { clearTimeout(t); res(); }, { once: true });
+        v.addEventListener('error', () => { clearTimeout(t); rej(new Error('เปิดวิดีโอนี้ไม่ได้')); }, { once: true });
+        v.src = url;
+      });
+      const at = isFinite(v.duration) && v.duration > 0 ? Math.max(0.1, Math.min(v.duration * 0.1, 10)) : 0.5; // ช่วงต้น มักไม่ใช่หน้าดำ
+      await new Promise((res, rej) => {
+        const t = setTimeout(() => rej(new Error('ดึงเฟรมวิดีโอนานเกินไป')), 15000);
+        v.addEventListener('seeked', () => { clearTimeout(t); res(); }, { once: true });
+        v.currentTime = at;
+      });
+      if (!v.videoWidth || !v.videoHeight) throw new Error('วิดีโอนี้ไม่มีภาพ');
+      const cv = document.createElement('canvas');
+      cv.width = v.videoWidth; cv.height = v.videoHeight;
+      cv.getContext('2d').drawImage(v, 0, 0);
+      return cv;
+    } finally { v.removeAttribute('src'); try { v.load(); } catch (e) { /* ignore */ } URL.revokeObjectURL(url); }
+  };
+  const imgSource = async (fileName) => {
+    const f = await getFile(fileName);
+    if (IMAGE_EXT.test(fileName)) return decodeImage(f);
+    let cover = null;
+    try { cover = (await getMeta(fileName)).cover; } catch (e) { /* อ่านแท็กไม่ได้ ลองทางอื่นต่อ */ }
+    if (cover) return decodeImage(cover);
+    if (VIDEO_EXT.test(fileName)) return grabFrame(f);
+    try { return await decodeImage(f); } catch (e) { throw noCoverError(); } // นามสกุลแปลกแต่เนื้อในเป็นภาพ
+  };
   const imgLoadOne = async (t, fileName) => {
     if (!fileName) throw new Error('ชื่อไฟล์ว่าง');
     if (!renderer) throw new Error('โหลดภาพเข้า costume ไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
@@ -912,7 +949,7 @@
     try {
       const storage = runtime.storage;
       if (!storage) throw new Error('ไม่พบระบบเก็บ asset ของโปรเจกต์');
-      const src = await decodeImage(await getFile(fileName));
+      const src = await imgSource(fileName);
       const w = Math.max(1, Math.round(src.width * imgScale)), h = Math.max(1, Math.round(src.height * imgScale));
       let cv = src;
       if (w !== src.width || h !== src.height) {
@@ -993,10 +1030,10 @@
         let fail = 0, first = '';
         for (const n of add) {
           if (!isy.on || gen !== isy.gen || isy.dirty) break; // ลิสเปลี่ยนระหว่างทาง → วนคำนวณใหม่
-          try { await imgLoadOne(t, n); isy.failed.delete(n); } catch (e) { isy.failed.set(n, performance.now()); fail++; if (!first) first = n + ': ' + errMsg(e); }
+          try { await imgLoadOne(t, n); isy.failed.delete(n); } catch (e) { isy.failed.set(n, e && e.noCover ? Infinity : performance.now()); fail++; if (!first) first = n + ': ' + errMsg(e); }
           await new Promise((r) => setTimeout(r, 0)); // ทีละภาพ คั่นด้วยการปล่อยเฟรม
         }
-        if (!isy.dirty) isy.err = fail ? 'ซิงก์ภาพ: โหลดไม่สำเร็จ ' + fail + ' ไฟล์ (ไฟล์แรก: ' + first + ') จะลองใหม่ทุก 10 วินาที' : '';
+        if (!isy.dirty) isy.err = fail ? 'ซิงก์ภาพ: โหลดไม่สำเร็จ ' + fail + ' ไฟล์ (ไฟล์แรก: ' + first + ') ไฟล์ที่ไม่มีภาพปกจะไม่ลองซ้ำ ที่เหลือลองใหม่ทุก 10 วินาที' : '';
       }
     } catch (e) { isy.err = errMsg(e); } finally { isy.running = false; }
   };
@@ -1406,16 +1443,16 @@
           { opcode: 'barAt', blockType: BR, text: 'ค่าแท่งที่ [I] จาก [N] แท่ง ที่วินาทีที่ [SEC] (0-100)', arguments: { I: { type: AN, defaultValue: 1 }, N: { type: AN, defaultValue: 32 }, SEC: { type: AN, defaultValue: 0 } } },
           { opcode: 'barsAtJSON', blockType: BR, text: 'ค่าทุกแท่ง [N] แท่ง ที่วินาทีที่ [SEC] (JSON)', arguments: { N: { type: AN, defaultValue: 32 }, SEC: { type: AN, defaultValue: 0 } } },
 
-          { blockType: Scratch.BlockType.LABEL, text: 'ภาพใน costume (โหลดไว้ล่วงหน้า)' },
+          { blockType: Scratch.BlockType.LABEL, text: 'ภาพ/ภาพปกใน costume (โหลดไว้ล่วงหน้า)' },
           { opcode: 'imgSetRes', blockType: BC, text: 'ตั้งความละเอียดภาพที่โหลด [S] (0.0-1.0)', arguments: { S: { type: AN, defaultValue: 0.5 } } },
-          { opcode: 'imgLoad', blockType: BC, text: 'โหลดภาพ [NAME] เข้า costume ของ [TARGET]', arguments: { NAME: { type: AS, defaultValue: 'cover.jpg' }, TARGET: { type: AS, menu: 'targets' } } },
-          { opcode: 'imgLoadList', blockType: BC, text: 'โหลดภาพตามลิส [LIST] เข้า costume ของ [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgLoad', blockType: BC, text: 'โหลดภาพของไฟล์ [NAME] เข้า costume ของ [TARGET]', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgLoadList', blockType: BC, text: 'โหลดภาพของไฟล์ตามลิส [LIST] เข้า costume ของ [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgCount', blockType: BR, text: 'จำนวนภาพที่โหลดไว้ใน [TARGET]', arguments: { TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgHas', blockType: BB, text: 'ภาพ [NAME] โหลดไว้ใน [TARGET] แล้ว?', arguments: { NAME: { type: AS, defaultValue: 'cover.jpg' }, TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgRemove', blockType: BC, text: 'ลบภาพ [NAME] ที่โหลดไว้จาก [TARGET]', arguments: { NAME: { type: AS, defaultValue: 'cover.jpg' }, TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgRemoveList', blockType: BC, text: 'ลบภาพตามลิส [LIST] ที่โหลดไว้จาก [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgRemoveAll', blockType: BC, text: 'ลบภาพที่โหลดไว้ทั้งหมดจาก [TARGET]', arguments: { TARGET: { type: AS, menu: 'targetsAll' } } },
-          { opcode: 'imgSyncOn', blockType: BC, text: 'เปิดซิงก์ภาพอัตโนมัติ: ลิส [LIST] → costume ของ [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'imgSyncOn', blockType: BC, text: 'เปิดซิงก์ภาพอัตโนมัติ: ไฟล์ในลิส [LIST] → costume ของ [TARGET]', arguments: { LIST: { type: AS, menu: 'lists' }, TARGET: { type: AS, menu: 'targets' } } },
           { opcode: 'imgSyncOff', blockType: BC, text: 'ปิดซิงก์ภาพอัตโนมัติ' },
           { opcode: 'imgSyncActive', blockType: BB, text: 'ซิงก์ภาพอัตโนมัติเปิดอยู่?' },
           { opcode: 'imgSyncBusy', blockType: BB, text: 'ซิงก์ภาพกำลังโหลด/ลบอยู่?' },
