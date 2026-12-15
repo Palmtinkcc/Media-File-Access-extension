@@ -1163,21 +1163,58 @@
   const skinById = new Map(); // skinId → entry
   const skinJobs = new Map(); // key → { key, name, soft, t, seq, running, waiters }
   const skinFail = new Map(); // key → { t, noCover }
-  const ssy = { on: false, list: null, snap: null, keys: [], names: [] };
+  const ssy = { on: false, list: null, snap: null, keys: [], names: [], tier: '' };
   let skinCap = 200, skinTtl = 30000, skinActive = 0, skinSeq = 0, skinEpoch = 0, skinErr = '', skinErrKey = '', skinTimer = 0;
-  const skinFresh = (e) => !!e && e.mx === imgMax && e.sc === imgScale;
-  const skinPrepare = async (name) => {
+  // ชุดแคช (tier): แต่ละชุดตั้งขนาดโหลดของตัวเองได้ เช่น ชุด "เล็ก" 100px สำหรับลิส และชุด "ใหญ่" 600px สำหรับหน้าแสดงผล (ภาพเดียวกันเก็บได้หลายชุดพร้อมกัน)
+  // ชุดที่ยังไม่เคยตั้งขนาด = ใช้ค่าเดิมของ "ตั้งขนาดภาพสูงสุด/ความละเอียดภาพ" เหมือนก่อนหน้านี้
+  const tiers = new Map();    // ชื่อชุด → { w, h, mode: 'fit' | 'stretch' } (w/h = 0 คือไม่จำกัด)
+  const tierOf = (v) => { v = v == null ? '' : String(v).trim(); return v === 'หลัก' ? '' : v; };
+  const ckey = (name, tier) => (tier ? tier + '\n' : '') + keyOf(name);
+  const tierSig = (tier) => { const c = tiers.get(tier); return c ? c.w + 'x' + c.h + ':' + c.mode : 'legacy:' + imgMax + ':' + imgScale; };
+  const skinFresh = (e) => !!e && e.cfg === tierSig(e.tier);
+  const viewOf = new WeakMap(); // ตัวละคร → { W, H, mode } ขนาดแสดงล่าสุดที่สั่งไว้ (ใช้ปรับซ้ำเมื่อสกินถูกแทนที่)
+  const applyView = (t, e, v) => { // ปรับขนาดแสดงของตัวละคร (ทำซ้ำทุกเฟรมได้ ไม่แตะอะไรถ้าค่าไม่เปลี่ยน)
+    const canStretch = typeof t.setStretch === 'function';
+    if (v.mode === 'stretch') {
+      if (!canStretch) throw new Error('สภาพแวดล้อมนี้ไม่มีระบบยืดภาพ (stretch) ใช้แบบคงสัดส่วนแทน');
+      const sx = v.W / e.dw * 100, sy = v.H / e.dh * 100, st = t.stretch;
+      if (Math.abs(t.size - 100) > 1e-9) t.setSize(100);
+      if (!st || Math.abs(st[0] - sx) > 1e-6 || Math.abs(st[1] - sy) > 1e-6) t.setStretch(sx, sy);
+    } else {
+      const sz = Math.min(v.W / e.dw, v.H / e.dh) * 100, st = t.stretch;
+      if (canStretch && st && (st[0] !== 100 || st[1] !== 100)) t.setStretch(100, 100);
+      if (Math.abs(t.size - sz) > 1e-6) t.setSize(sz);
+    }
+  };
+  const skinPrepare = async (name, tier) => {
+    const c = tiers.get(tier), cfg = tierSig(tier), mx = imgMax, sc = imgScale; // จดค่าตั้งไว้ก่อนเริ่มอ่าน (ถ้าเปลี่ยนระหว่างโหลด จะถูกโหลดใหม่เอง)
     const f = await getFile(name);
-    const mx = imgMax, sc = imgScale;
     const src = await imgSource(name, f);
-    const r = imgResize(src, mx, sc);
-    return { cv: r.cv, dw: r.dw, dh: r.dh, ow: src.width, oh: src.height, mx, sc, sig: f.size + ':' + f.lastModified };
+    const sig = f.size + ':' + f.lastModified;
+    if (!c) { const r = imgResize(src, mx, sc); return { cv: r.cv, dw: r.dw, dh: r.dh, ow: src.width, oh: src.height, cfg, sig }; }
+    const ow = src.width, oh = src.height;
+    let w, h;
+    if (c.mode === 'stretch') { w = c.w > 0 ? c.w : ow; h = c.h > 0 ? c.h : oh; } // ยืดเต็มขนาดที่ตั้ง (ไม่คงสัดส่วน)
+    else { const k = Math.min(1, c.w > 0 ? c.w / ow : 1, c.h > 0 ? c.h / oh : 1); w = ow * k; h = oh * k; } // คงสัดส่วน ไม่ขยายภาพที่เล็กกว่า
+    w = Math.max(1, Math.round(w)); h = Math.max(1, Math.round(h));
+    let cv = src;
+    if (w !== ow || h !== oh) {
+      cv = document.createElement('canvas'); cv.width = w; cv.height = h;
+      const g = cv.getContext('2d');
+      g.imageSmoothingEnabled = true; g.imageSmoothingQuality = 'high';
+      g.drawImage(src, 0, 0, w, h);
+    }
+    return { cv, dw: w, dh: h, ow, oh, cfg, sig };
   };
   const skinShownBy = (id, fn) => { // ทุกตัวละคร/โคลนที่กำลังแสดงสกินนี้อยู่
     for (const t of runtime.targets) { const d = renderer._allDrawables[t.drawableID]; if (d && d.skin && d.skin.id === id) fn(t); }
   };
   const skinSwap = (old, ne) => { // แทนที่ภาพเดิมด้วยภาพใหม่ (เช่น ตั้งขนาดใหม่) ตัวที่แสดงอยู่เปลี่ยนตามโดยไม่กะพริบ
-    skinShownBy(old.id, (t) => renderer.updateDrawableSkinId(t.drawableID, ne.id));
+    skinShownBy(old.id, (t) => {
+      renderer.updateDrawableSkinId(t.drawableID, ne.id);
+      const v = viewOf.get(t);
+      if (v) { try { applyView(t, ne, v); } catch (x) { /* ignore */ } } // ขนาดโหลดเปลี่ยน → คงขนาดที่แสดงเดิมไว้
+    });
     skinById.delete(old.id);
     try { renderer.destroySkin(old.id); } catch (e) { /* ignore */ }
   };
@@ -1185,7 +1222,7 @@
     if (skins.get(e.key) === e) skins.delete(e.key);
     skinById.delete(e.id);
     if (renderer) {
-      skinShownBy(e.id, (t) => t.setCostume(t.currentCostume));
+      skinShownBy(e.id, (t) => { viewOf.delete(t); t.setCostume(t.currentCostume); });
       try { renderer.destroySkin(e.id); } catch (x) { /* ignore */ }
     }
   };
@@ -1199,13 +1236,14 @@
       for (let i = 0; skins.size > skinCap && i < arr.length; i++) skinDrop(arr[i]);
     }
   };
-  const skinEnqueue = (name, soft) => {
-    const key = keyOf(name);
+  const skinEnqueue = (name, soft, tier) => {
+    tier = tier || '';
+    const key = ckey(name, tier);
     let j = skinJobs.get(key);
     if (j) { if (soft) j.t = performance.now(); else j.soft = false; return j; }
     const f = skinFail.get(key);
     if (f && (f.noCover || performance.now() - f.t < SKIN_RETRY_MS)) return null; // เพิ่งล้ม/ไม่มีภาพปก → ไม่รัวซ้ำ
-    j = { key, name, soft, t: performance.now(), seq: ++skinSeq, running: false, waiters: [] };
+    j = { key, name, tier, soft, t: performance.now(), seq: ++skinSeq, running: false, waiters: [] };
     skinJobs.set(key, j);
     skinPump();
     return j;
@@ -1227,7 +1265,7 @@
     if (skinTimer) return;
     skinTimer = setInterval(() => {
       skinEvict();
-      if (ssy.on) for (let i = 0; i < ssy.keys.length; i++) if (!skinFresh(skins.get(ssy.keys[i]))) skinEnqueue(ssy.names[i], false); // ลองใหม่ตัวที่ยังไม่มี/ล้มไปแล้ว/ค่าขนาดเปลี่ยน
+      if (ssy.on) for (let i = 0; i < ssy.keys.length; i++) if (!skinFresh(skins.get(ssy.keys[i]))) skinEnqueue(ssy.names[i], false, ssy.tier); // ลองใหม่ตัวที่ยังไม่มี/ล้มไปแล้ว/ค่าขนาดเปลี่ยน
       if (!skins.size && !skinJobs.size && !ssy.on) { clearInterval(skinTimer); skinTimer = 0; } // ว่างแล้วเลิกตั้งเวลา ไม่กินแรงตอนไม่ได้ใช้
     }, 1000);
   };
@@ -1236,12 +1274,12 @@
     const ep = skinEpoch;
     let err = null;
     try {
-      const prep = await skinPrepare(j.name);
+      const prep = await skinPrepare(j.name, j.tier);
       if (!renderer) throw new Error('แสดงภาพไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
       if (ep === skinEpoch) { // ถ้าระหว่างนั้นมีการสั่งลบแคชทั้งหมด ผลที่ได้ทิ้งไป
         const res = Math.max(prep.cv.width / prep.dw, prep.cv.height / prep.dh); // ตัวคูณเดียว ไม่ให้ด้านไหนเกินขนาดที่ตั้ง
         const id = renderer.createBitmapSkin(prep.cv, res, [prep.cv.width / res / 2, prep.cv.height / res / 2]);
-        const e = { id, key: j.key, name: j.name, ow: prep.ow, oh: prep.oh, mx: prep.mx, sc: prep.sc, sig: prep.sig, used: performance.now() };
+        const e = { id, key: j.key, name: j.name, tier: j.tier || '', ow: prep.ow, oh: prep.oh, dw: prep.dw, dh: prep.dh, cfg: prep.cfg, bytes: prep.cv.width * prep.cv.height * 4, sig: prep.sig, used: performance.now() };
         const old = skins.get(j.key);
         skins.set(j.key, e); skinById.set(id, e);
         if (old) skinSwap(old, e);
@@ -1259,25 +1297,29 @@
     for (const w of j.waiters) { if (err) w.rej(err); else w.res(); }
     skinPump();
   };
-  const skinLoadWait = (name) => { // รอจนโหลดเสร็จ (บล็อก "โหลดเข้าแคช")
-    const key = keyOf(name);
+  const skinLoadWait = (name, tier) => { // รอจนโหลดเสร็จ (บล็อก "โหลดเข้าแคช")
+    tier = tier || '';
+    const key = ckey(name, tier);
     if (skinFresh(skins.get(key))) { skins.get(key).used = performance.now(); return Promise.resolve(); }
     skinFail.delete(key); // สั่งโหลดเองตรงๆ → ลองใหม่เสมอ
-    const j = skinEnqueue(name, false);
+    const j = skinEnqueue(name, false, tier);
     return new Promise((res, rej) => j.waiters.push({ res, rej }));
   };
-  const skinShow = (t, name) => { // เรียกซ้ำทุกเฟรมได้ ถ้าแสดงอยู่แล้วแทบไม่เสียแรง
-    const key = keyOf(name), e = skins.get(key);
+  const skinShow = (t, name, tier, view) => { // เรียกซ้ำทุกเฟรมได้ ถ้าแสดงอยู่แล้วแทบไม่เสียแรง (view = { W, H, mode } ถ้าต้องปรับขนาดแสดงด้วย)
+    tier = tier || '';
+    const key = ckey(name, tier), e = skins.get(key);
     if (e) {
       e.used = performance.now();
       if (t.drawableID != null) {
         const d = renderer._allDrawables[t.drawableID];
-        if (!(d && d.skin && d.skin.id === e.id)) { renderer.updateDrawableSkinId(t.drawableID, e.id); if (runtime.requestRedraw) runtime.requestRedraw(); }
+        const changed = !(d && d.skin && d.skin.id === e.id);
+        if (changed) { renderer.updateDrawableSkinId(t.drawableID, e.id); if (runtime.requestRedraw) runtime.requestRedraw(); }
+        if (view) { viewOf.set(t, view); applyView(t, e, view); } else if (changed) viewOf.delete(t);
       }
-      if (!skinFresh(e)) skinEnqueue(name, true); // ตั้งขนาด/ความละเอียดใหม่ → โหลดใหม่เบื้องหลัง ระหว่างนี้แสดงของเดิมไปก่อน
+      if (!skinFresh(e)) skinEnqueue(name, true, tier); // ตั้งขนาด/ความละเอียดใหม่ → โหลดใหม่เบื้องหลัง ระหว่างนี้แสดงของเดิมไปก่อน
       return;
     }
-    skinEnqueue(name, true); // ยังไม่มี → เริ่มโหลดให้ (ไม่รอ) แล้วค่อยเรียกซ้ำเมื่อพร้อม
+    skinEnqueue(name, true, tier); // ยังไม่มี → เริ่มโหลดให้ (ไม่รอ) แล้วค่อยเรียกซ้ำเมื่อพร้อม
   };
   const skinClear = () => {
     skinEpoch++;
@@ -1294,11 +1336,11 @@
     for (const x of v) {
       const n = Cast.toString(x);
       if (!n) continue;
-      const k = keyOf(n);
+      const k = ckey(n, ssy.tier);
       if (seen.has(k)) continue;
       seen.add(k); keys.push(k); names.push(n);
       const e = skins.get(k);
-      if (skinFresh(e)) e.used = performance.now(); else skinEnqueue(n, false);
+      if (skinFresh(e)) e.used = performance.now(); else skinEnqueue(n, false, ssy.tier);
     }
     ssy.keys = keys; ssy.names = names;
     skinEnsureTimer();
@@ -1713,18 +1755,23 @@
 
 
           { blockType: Scratch.BlockType.LABEL, text: 'ภาพแคชในหน่วยความจำ (เร็ว ไม่ใช้ costume)' },
-          { opcode: 'cacheLoad', blockType: BC, text: 'โหลดภาพของไฟล์ [NAME] เข้าแคชหน่วยความจำ', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' } } },
-          { opcode: 'cacheLoadList', blockType: BC, text: 'โหลดภาพของไฟล์ตามลิส [LIST] เข้าแคชหน่วยความจำ', arguments: { LIST: { type: AS, menu: 'lists' } } },
-          { opcode: 'cacheSyncOn', blockType: BC, text: 'เปิดโหลดภาพเข้าแคชอัตโนมัติจากลิส [LIST]', arguments: { LIST: { type: AS, menu: 'lists' } } },
+          { opcode: 'cacheSetTier', blockType: BC, text: 'ตั้งขนาดโหลดของชุดแคช [TIER]: กว้าง [W] สูง [H] px (0 = ไม่จำกัด) แบบ [MODE]', arguments: { TIER: { type: AS, defaultValue: 'หลัก' }, W: { type: AN, defaultValue: 100 }, H: { type: AN, defaultValue: 100 }, MODE: { type: AS, menu: 'loadModes', defaultValue: 'fit' } } },
+          { opcode: 'cacheLoad', blockType: BC, text: 'โหลดภาพของไฟล์ [NAME] เข้าแคชหน่วยความจำ ชุด [TIER]', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TIER: { type: AS, defaultValue: 'หลัก' } } },
+          { opcode: 'cacheLoadList', blockType: BC, text: 'โหลดภาพของไฟล์ตามลิส [LIST] เข้าแคชหน่วยความจำ ชุด [TIER]', arguments: { LIST: { type: AS, menu: 'lists' }, TIER: { type: AS, defaultValue: 'หลัก' } } },
+          { opcode: 'cacheSyncOn', blockType: BC, text: 'เปิดโหลดภาพเข้าแคชอัตโนมัติจากลิส [LIST] ชุด [TIER]', arguments: { LIST: { type: AS, menu: 'lists' }, TIER: { type: AS, defaultValue: 'หลัก' } } },
           { opcode: 'cacheSyncOff', blockType: BC, text: 'ปิดโหลดภาพเข้าแคชอัตโนมัติ' },
-          { opcode: 'cacheShow', blockType: BC, text: 'แสดงภาพแคช [NAME] บน [TARGET] (ถ้ายังไม่มีจะเริ่มโหลดให้เอง)', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TARGET: { type: AS, menu: 'targets' } } },
-          { opcode: 'cacheReady', blockType: BB, text: 'ภาพแคช [NAME] พร้อมแล้ว?', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' } } },
+          { opcode: 'cacheShow', blockType: BC, text: 'แสดงภาพแคช [NAME] ชุด [TIER] บน [TARGET] (ถ้ายังไม่มีจะเริ่มโหลดให้เอง)', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TIER: { type: AS, defaultValue: 'หลัก' }, TARGET: { type: AS, menu: 'targets' } } },
+          { opcode: 'cacheShowSized', blockType: BC, text: 'แสดงภาพแคช [NAME] ชุด [TIER] บน [TARGET] ขนาดแสดง กว้าง [W] สูง [H] px แบบ [MODE] (เรียกซ้ำทุกเฟรมได้)', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TIER: { type: AS, defaultValue: 'หลัก' }, TARGET: { type: AS, menu: 'targets' }, W: { type: AN, defaultValue: 100 }, H: { type: AN, defaultValue: 100 }, MODE: { type: AS, menu: 'viewModes', defaultValue: 'fit' } } },
+          { opcode: 'cacheReady', blockType: BB, text: 'ภาพแคช [NAME] ชุด [TIER] พร้อมแล้ว?', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TIER: { type: AS, defaultValue: 'หลัก' } } },
           { opcode: 'cacheCount', blockType: BR, text: 'จำนวนภาพในแคช' },
           { opcode: 'cachePending', blockType: BR, text: 'จำนวนภาพที่รอโหลดอยู่' },
           { opcode: 'cacheSet', blockType: BC, text: 'ตั้งแคชภาพ: เก็บไม่เกิน [N] ภาพ ลบภาพที่ไม่ได้ใช้เกิน [SEC] วินาที (0 = ไม่ลบตามเวลา)', arguments: { N: { type: AN, defaultValue: 200 }, SEC: { type: AN, defaultValue: 30 } } },
-          { opcode: 'cacheRemove', blockType: BC, text: 'ลบภาพแคช [NAME]', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' } } },
+          { opcode: 'cacheRemove', blockType: BC, text: 'ลบภาพแคช [NAME] ชุด [TIER]', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TIER: { type: AS, defaultValue: 'หลัก' } } },
           { opcode: 'cacheClear', blockType: BC, text: 'ลบภาพแคชทั้งหมด' },
           { opcode: 'cacheError', blockType: BR, text: 'ข้อผิดพลาดล่าสุดของแคชภาพ' },
+          { opcode: 'cacheBytes', blockType: BR, text: 'ขนาดแคชภาพรวม (ประมาณ) หน่วย [UNIT]', arguments: { UNIT: { type: AS, menu: 'byteUnits', defaultValue: 'mb' } } },
+          { opcode: 'cacheStats', blockType: BR, text: 'สถิติแคชภาพ (JSON: จำนวน/ขนาด/แยกตามชุด)' },
+          { opcode: 'cacheImageInfo', blockType: BR, text: 'ข้อมูลภาพแคช [NAME] ชุด [TIER] (JSON)', arguments: { NAME: { type: AS, defaultValue: 'song.mp3' }, TIER: { type: AS, defaultValue: 'หลัก' } } },
 
           { blockType: Scratch.BlockType.LABEL, text: 'YouTube (ลงชื่อเข้า + เพลย์ลิสต์)' },
           { opcode: 'ytSetClientId', blockType: BC, text: 'ตั้ง Google Client ID เป็น [ID]', arguments: { ID: { type: AS, defaultValue: 'xxxx.apps.googleusercontent.com' } } },
@@ -1761,6 +1808,9 @@
           onoff: { acceptReporters: false, items: [{ text: 'เปิด', value: 'on' }, { text: 'ปิด', value: 'off' }] },
           fxModes: { acceptReporters: false, items: [{ text: 'ปิด', value: 'off' }, { text: 'เฟดเสียง', value: 'fade' }, { text: 'ลดความเร็ว', value: 'slow' }, { text: 'เฟดเสียง + ลดความเร็ว', value: 'both' }] },
           anScales: { acceptReporters: false, items: [{ text: 'ปรับให้ส่วนที่ดังสุดของเพลง = 100', value: 'peak' }, { text: 'ตามจริง (เหมือนระดับเสียงรวม)', value: 'abs' }] },
+          loadModes: { acceptReporters: false, items: [{ text: 'คงสัดส่วน (ไม่ขยายเกินต้นฉบับ)', value: 'fit' }, { text: 'ยืดให้เท่าขนาดที่ตั้ง', value: 'stretch' }] },
+          viewModes: { acceptReporters: false, items: [{ text: 'คงสัดส่วน (พอดีกรอบ)', value: 'fit' }, { text: 'ยืดให้เต็มกรอบ', value: 'stretch' }] },
+          byteUnits: { acceptReporters: false, items: [{ text: 'ไบต์', value: 'b' }, { text: 'KB', value: 'kb' }, { text: 'MB', value: 'mb' }] },
           targetsAll: { acceptReporters: true, items: 'getTargetsAll' },
           targets: { acceptReporters: true, items: 'getTargets' },
           lists: { acceptReporters: false, items: 'getLists' },
@@ -2275,12 +2325,13 @@
     imgSyncError() { return isy.err; }
 
     // ----- ภาพแคชในหน่วยความจำ -----
-    cacheLoad(a) { return safe(async () => { await skinLoadWait(Cast.toString(a.NAME)); }); }
+    cacheLoad(a) { return safe(async () => { await skinLoadWait(Cast.toString(a.NAME), tierOf(a.TIER)); }); }
     cacheLoadList(a, util) {
       let names;
+      const tier = tierOf(a.TIER);
       try { names = [...new Set(this._findList(a.LIST, util).value.map((x) => Cast.toString(x)).filter(Boolean))]; } catch (e) { lastError = errMsg(e); return; }
       return safe(async () => {
-        const rs = await Promise.allSettled(names.map((n) => skinLoadWait(n)));
+        const rs = await Promise.allSettled(names.map((n) => skinLoadWait(n, tier)));
         const bad = rs.map((r, i) => [r, i]).filter(([r]) => r.status === 'rejected');
         if (bad.length) throw new Error('โหลดภาพเข้าแคชไม่สำเร็จ ' + bad.length + ' ไฟล์ (ไฟล์แรก: ' + names[bad[0][1]] + ': ' + errMsg(bad[0][0].reason) + ')');
       });
@@ -2289,7 +2340,7 @@
       return trySync(() => {
         if (!renderer) throw new Error('แสดงภาพไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
         skinSyncStop();
-        ssy.list = this._findList(a.LIST, util); ssy.snap = null; ssy.on = true;
+        ssy.list = this._findList(a.LIST, util); ssy.tier = tierOf(a.TIER); ssy.snap = null; ssy.on = true;
         skinSyncTimer = setInterval(skinSyncTick, 100);
         skinSyncTick(); skinEnsureTimer();
       });
@@ -2298,10 +2349,53 @@
     cacheShow(a, util) {
       return trySync(() => {
         if (!renderer) throw new Error('แสดงภาพไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
-        skinShow(this._target(a.TARGET, util), Cast.toString(a.NAME));
+        skinShow(this._target(a.TARGET, util), Cast.toString(a.NAME), tierOf(a.TIER));
       });
     }
-    cacheReady(a) { return skinFresh(skins.get(keyOf(Cast.toString(a.NAME)))); }
+    cacheShowSized(a, util) {
+      return trySync(() => {
+        if (!renderer) throw new Error('แสดงภาพไม่ได้ในสภาพแวดล้อมนี้ (ไม่มี renderer)');
+        const t = this._target(a.TARGET, util);
+        const W = Math.max(1, Cast.toNumber(a.W)), H = Math.max(1, Cast.toNumber(a.H)), mode = Cast.toString(a.MODE) === 'stretch' ? 'stretch' : 'fit';
+        let v = viewOf.get(t);
+        if (!v || v.W !== W || v.H !== H || v.mode !== mode) v = { W, H, mode }; // ค่าเดิมใช้ออบเจ็กต์เดิม ไม่สร้างใหม่ทุกเฟรม
+        skinShow(t, Cast.toString(a.NAME), tierOf(a.TIER), v);
+      });
+    }
+    cacheSetTier(a) {
+      const tier = tierOf(a.TIER);
+      tiers.set(tier, {
+        w: Math.max(0, Math.floor(Cast.toNumber(a.W)) || 0),
+        h: Math.max(0, Math.floor(Cast.toNumber(a.H)) || 0),
+        mode: Cast.toString(a.MODE) === 'stretch' ? 'stretch' : 'fit'
+      });
+      skinEnsureTimer(); // ภาพที่โหลดไว้ด้วยขนาดเก่าจะถูกโหลดใหม่เบื้องหลัง (ระหว่างนี้แสดงของเดิม)
+    }
+    cacheReady(a) { return skinFresh(skins.get(ckey(Cast.toString(a.NAME), tierOf(a.TIER)))); }
+    cacheBytes(a) {
+      let n = 0;
+      for (const e of skins.values()) n += e.bytes || 0;
+      const u = Cast.toString(a.UNIT);
+      return u === 'mb' ? Math.round(n / 1048576 * 100) / 100 : u === 'kb' ? Math.round(n / 1024 * 10) / 10 : n;
+    }
+    cacheStats() {
+      const out = { count: skins.size, pending: skinJobs.size, bytes: 0, tiers: {} };
+      for (const e of skins.values()) {
+        const k = e.tier || 'หลัก';
+        const o = out.tiers[k] || (out.tiers[k] = { count: 0, bytes: 0 });
+        o.count++; o.bytes += e.bytes || 0; out.bytes += e.bytes || 0;
+      }
+      for (const [k, c] of tiers) {
+        const o = out.tiers[k || 'หลัก'] || (out.tiers[k || 'หลัก'] = { count: 0, bytes: 0 });
+        o.loadWidth = c.w; o.loadHeight = c.h; o.mode = c.mode;
+      }
+      return JSON.stringify(out);
+    }
+    cacheImageInfo(a) {
+      const tier = tierOf(a.TIER), e = skins.get(ckey(Cast.toString(a.NAME), tier));
+      if (!e) return JSON.stringify({ loaded: false, loading: skinJobs.has(ckey(Cast.toString(a.NAME), tier)) });
+      return JSON.stringify({ loaded: true, upToDate: skinFresh(e), width: e.dw, height: e.dh, originalWidth: e.ow, originalHeight: e.oh, bytes: e.bytes });
+    }
     cacheCount() { return skins.size; }
     cachePending() { return skinJobs.size; }
     cacheSet(a) {
@@ -2311,7 +2405,7 @@
     }
     cacheRemove(a) {
       return trySync(() => {
-        const key = keyOf(Cast.toString(a.NAME)), e = skins.get(key), j = skinJobs.get(key);
+        const key = ckey(Cast.toString(a.NAME), tierOf(a.TIER)), e = skins.get(key), j = skinJobs.get(key);
         if (j && !j.running) { skinJobs.delete(key); for (const w of j.waiters) w.res(); }
         if (e) skinDrop(e);
         skinFail.delete(key);
