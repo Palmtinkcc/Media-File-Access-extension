@@ -466,6 +466,8 @@
     for (const k of [...pre.keys()]) dropPre(k);
     for (const c of urlCache.values()) dropURL(c.url);
     urlCache.clear();
+    // เปลี่ยน/เลือกโฟลเดอร์ใหม่ → ภาพที่เคยโหลดไม่ได้เพราะยังไม่มีโฟลเดอร์ ให้ลองใหม่ทันที ไม่ต้องรอ 10 วินาที
+    try { skinFail.clear(); isy.failed.clear(); isy.dirty = true; prepCache.clear(); prepBytes = 0; } catch (e) { /* ยังไม่ได้สร้างระบบภาพ */ }
   };
 
   // คำสั่งที่ต้องเร็ว (เล่น/แสดงภาพ ฯลฯ) ต้องเป็น sync ไม่คืน Promise ไม่งั้น Scratch จะรอ 1 เฟรมแม้ใน run without screen refresh
@@ -514,10 +516,17 @@
     set('seekto', (d) => { if (d.seekTime != null) media.currentTime = d.seekTime; });
     set('seekbackward', (d) => { media.currentTime = Math.max(0, media.currentTime - (d.seekOffset || 10)); });
     set('seekforward', (d) => { media.currentTime = Math.min(media.duration || 0, media.currentTime + (d.seekOffset || 10)); });
+    // ปุ่มก่อนหน้า/ถัดไปบนแผงควบคุมระบบ (แจ้งเตือน/ล็อกสกรีน Android): ถ้าโปรเจกต์มีสคริปต์ "เมื่อกด…บนแผงควบคุมระบบ" ให้โปรเจกต์จัดการเอง
+    // (เช่น ใช้อัลกอริทึมสุ่ม/วนเพลงของตัวเอง) ถ้าไม่มีสคริปต์รับ จึงใช้คิวของส่วนเสริมแบบเดิม
+    const handledByProject = (op) => { try { const r = runtime.startHats(op); return Array.isArray(r) && r.length > 0; } catch (e) { return false; } };
     set('previoustrack', () => {
+      if (handledByProject('fileaccess_whenMediaPrev')) return;
       if (queue.length && media.currentTime <= 3) safe(() => advance(-1)); else media.currentTime = 0;
     });
-    set('nexttrack', () => { if (queue.length) safe(() => advance(1)); });
+    set('nexttrack', () => {
+      if (handledByProject('fileaccess_whenMediaNext')) return;
+      if (queue.length) safe(() => advance(1));
+    });
     const pos = () => {
       try {
         if (isFinite(media.duration) && media.duration > 0) {
@@ -1155,7 +1164,7 @@
   const skinJobs = new Map(); // key → { key, name, soft, t, seq, running, waiters }
   const skinFail = new Map(); // key → { t, noCover }
   const ssy = { on: false, list: null, snap: null, keys: [], names: [] };
-  let skinCap = 200, skinTtl = 30000, skinActive = 0, skinSeq = 0, skinEpoch = 0, skinErr = '', skinTimer = 0;
+  let skinCap = 200, skinTtl = 30000, skinActive = 0, skinSeq = 0, skinEpoch = 0, skinErr = '', skinErrKey = '', skinTimer = 0;
   const skinFresh = (e) => !!e && e.mx === imgMax && e.sc === imgScale;
   const skinPrepare = async (name) => {
     const f = await getFile(name);
@@ -1237,13 +1246,14 @@
         skins.set(j.key, e); skinById.set(id, e);
         if (old) skinSwap(old, e);
         skinFail.delete(j.key);
+        if (skinErrKey === j.key) { skinErr = ''; skinErrKey = ''; } // ไฟล์ที่เคยล้มโหลดได้แล้ว → ล้างข้อความผิดพลาดที่ค้างอยู่
         skinEnsureTimer();
         skinEvict();
       }
     } catch (x) {
       err = x;
       skinFail.set(j.key, { t: performance.now(), noCover: !!x.noCover });
-      skinErr = j.name + ': ' + errMsg(x);
+      skinErr = j.name + ': ' + errMsg(x); skinErrKey = j.key;
     }
     skinJobs.delete(j.key); skinActive--; j.running = false;
     for (const w of j.waiters) { if (err) w.rej(err); else w.res(); }
@@ -1635,6 +1645,8 @@
           { opcode: 'playerVideoSize', blockType: BR, text: 'ขนาดวิดีโอ [ATTR] (พิกเซล)', arguments: { ATTR: { type: AS, menu: 'sizeAttr', defaultValue: 'width' } } },
           { opcode: 'whenEnded', blockType: Scratch.BlockType.EVENT, text: 'เมื่อเล่นจบ', isEdgeActivated: false },
           { opcode: 'whenLoaded', blockType: Scratch.BlockType.EVENT, text: 'เมื่อโหลดไฟล์ใหม่เข้าเครื่องเล่น', isEdgeActivated: false },
+          { opcode: 'whenMediaNext', blockType: Scratch.BlockType.EVENT, text: 'เมื่อกดเพลงถัดไปบนแผงควบคุมระบบ (แจ้งเตือน/ล็อกสกรีน)', isEdgeActivated: false },
+          { opcode: 'whenMediaPrev', blockType: Scratch.BlockType.EVENT, text: 'เมื่อกดเพลงก่อนหน้าบนแผงควบคุมระบบ (แจ้งเตือน/ล็อกสกรีน)', isEdgeActivated: false },
 
           { blockType: Scratch.BlockType.LABEL, text: 'คิวเพลง (เล่นต่ออัตโนมัติแม้อยู่พื้นหลัง)' },
           { opcode: 'queueAdd', blockType: BC, text: 'เพิ่ม [PATH] ต่อท้ายคิว', arguments: { PATH: { type: AS, defaultValue: 'song.mp3' } } },
@@ -2027,8 +2039,19 @@
       add(vm.editingTarget); add(runtime.getTargetForStage());
       return out.length ? out : [{ text: '(ยังไม่มีลิส)', value: '' }];
     }
+    // ในโปรเจกต์ที่คอมไพล์ (รวมถึงไฟล์ที่ package เป็น HTML) ช่องชื่อ LIST ถูกส่งมาเป็นข้อความ "[object Object]" แทนรหัสลิส
+    // → อ่านรหัสลิสที่เลือกไว้จากตัวบล็อกที่กำลังทำงานอยู่แทน (ในโหมดปกติ a.LIST เป็นรหัสลิสอยู่แล้ว ไม่ต้องใช้ทางนี้)
+    _listFromBlock(util) {
+      try {
+        const th = util && util.thread, id = th && th.peekStack && th.peekStack();
+        const blk = id && util.target.blocks.getBlock(id);
+        const f = blk && blk.fields && blk.fields.LIST;
+        return f ? Cast.toString(f.value) : '';
+      } catch (e) { return ''; }
+    }
     _findList(ref, util) {
-      const name = Cast.toString(ref);
+      let name = ref && typeof ref === 'object' ? Cast.toString(ref.id || ref.value || ref.name || '') : Cast.toString(ref);
+      if (name === '[object Object]' || name === '') name = this._listFromBlock(util) || name;
       let v = util.target.lookupVariableById(name);
       if (!v || v.type !== 'list') v = util.target.lookupVariableByNameAndType(name, 'list');
       if (!v || !Array.isArray(v.value)) throw new Error('ไม่พบลิส: ' + (name || '(ว่าง)'));
