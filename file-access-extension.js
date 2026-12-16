@@ -57,6 +57,7 @@
   };
   const dirCache = new Map();   // path → DirectoryHandle (ไม่ต้องไล่เปิดทีละชั้นทุกครั้ง)
   const listCache = new Map();  // path → { t, p } ผลรายการโฟลเดอร์ช่วงสั้นๆ
+  const arrCache = new Map();   // path → { json, checked } ผลบล็อก 'รายการใน (array)'
   const dirHandle = async (parts, create) => {
     needRoot();
     let d = root, i = 0;
@@ -212,7 +213,7 @@
   };
   const FIELDS = {
     TIT2: 'title', TT2: 'title', TPE1: 'artist', TP1: 'artist', TALB: 'album', TAL: 'album',
-    TYER: 'year', TYE: 'year', TDRC: 'year', TRCK: 'track', TRK: 'track', TCON: 'genre', TCO: 'genre'
+    TYER: 'year', TYE: 'year', TDRC: 'year', TRCK: 'track', TRK: 'track', TCON: 'genre', TCO: 'genre', TBPM: 'bpm', TBP: 'bpm'
   };
 
   // ยกเลิก unsynchronisation (FF 00 → FF)
@@ -390,6 +391,25 @@
     return c;
   };
 
+  // รายการโฟลเดอร์แบบ array ซ้อน array: [ชื่อไฟล์, ชื่อเพลง, ศิลปิน, อัลบั้ม, BPM, ปี, แทร็ก, แนวเพลง]
+  const buildRows = async (parts) => {
+    const items = JSON.parse(await listDir(parts));
+    const base = parts.join('/');
+    const rows = new Array(items.length);
+    let next = 0;
+    const worker = async () => {
+      while (next < items.length) {
+        const i = next++, it = items[i], t = {};
+        if (it.kind === 'file') {
+          try { Object.assign(t, (await loadMeta((base ? base + '/' : '') + it.name)).tags); } catch (e) { /* อ่านแท็กไม่ได้ → เว้นว่าง */ }
+        }
+        rows[i] = [it.name, t.title || '', t.artist || '', t.album || '', t.bpm || '', t.year || '', t.track || '', t.genre || ''];
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, items.length) }, worker)); // อ่านพร้อมกันไม่เกิน 6 ไฟล์
+    return JSON.stringify(rows);
+  };
+
   // ---------- โหลดล่วงหน้า (สูงสุด 3 ไฟล์) + แคชภาพ ----------
   const MAX_PRE = 3, MAX_IMG = 3, IMG_TTL = 3000;
   const pre = new Map();          // key → { kind: 'image' | 'media', size, mtime, canvas?, el? }
@@ -484,11 +504,11 @@
     for (const k of [...imgCache.keys()]) if (hit(k)) imgCache.delete(k);
     for (const k of [...pre.keys()]) if (hit(k)) dropPre(k);
     for (const [k, c] of [...urlCache]) if (hit(k)) { dropURL(c.url); urlCache.delete(k); }
-    listCache.clear();
+    listCache.clear(); arrCache.clear();
   };
   // เปลี่ยนโฟลเดอร์หลัก → cache เก่าใช้ไม่ได้ (path เดียวกันอาจเป็นคนละไฟล์)
   const onRootChanged = () => {
-    dirCache.clear(); listCache.clear(); metaCache.clear(); infoCache.clear(); imgCache.clear();
+    dirCache.clear(); listCache.clear(); arrCache.clear(); metaCache.clear(); infoCache.clear(); imgCache.clear();
     for (const k of [...pre.keys()]) dropPre(k);
     for (const c of urlCache.values()) dropURL(c.url);
     urlCache.clear();
@@ -1677,6 +1697,7 @@
           { opcode: 'pathExists', blockType: Scratch.BlockType.BOOLEAN, text: '[PATH] มีอยู่?', arguments: { PATH: { type: Scratch.ArgumentType.STRING, defaultValue: 'file.txt' } } },
           { opcode: 'isFolder', blockType: Scratch.BlockType.BOOLEAN, text: '[PATH] เป็นโฟลเดอร์?', arguments: { PATH: { type: Scratch.ArgumentType.STRING, defaultValue: 'newfolder' } } },
           { opcode: 'listFolder', blockType: Scratch.BlockType.REPORTER, text: 'รายการใน [PATH] (JSON)', arguments: { PATH: { type: Scratch.ArgumentType.STRING, defaultValue: '.' } } },
+          { opcode: 'listFolderArray', blockType: Scratch.BlockType.REPORTER, text: 'รายการใน [PATH] (array)', arguments: { PATH: { type: Scratch.ArgumentType.STRING, defaultValue: '.' } } },
 
           { blockType: Scratch.BlockType.LABEL, text: 'อ่าน / เขียนไฟล์' },
           { opcode: 'readText', blockType: Scratch.BlockType.REPORTER, text: 'อ่านข้อความจาก [PATH]', arguments: { PATH: { type: Scratch.ArgumentType.STRING, defaultValue: 'file.txt' } } },
@@ -1902,7 +1923,7 @@
     goUp() { cwd.pop(); }
     getPath() { return '/' + cwd.join('/'); }
     createPath(a) {
-      return safe(async () => { await dirHandle(parse(a.PATH), true); listCache.clear(); });
+      return safe(async () => { await dirHandle(parse(a.PATH), true); listCache.clear(); arrCache.clear(); });
     }
     deletePath(a) {
       return safe(async () => {
@@ -1920,6 +1941,23 @@
     pathExists(a) { return safe(async () => (await kindOf(a.PATH)) !== null, false); }
     isFolder(a) { return safe(async () => (await kindOf(a.PATH)) === 'directory', false); }
     listFolder(a) { return safe(() => listDir(parse(a.PATH)), '[]'); }
+    listFolderArray(a) {
+      const parts = parse(a.PATH), key = parts.join('/'), c = arrCache.get(key);
+      const read = async () => {
+        const e = { json: await buildRows(parts), checked: Date.now() };
+        arrCache.set(key, e);
+        return e;
+      };
+      if (c) {
+        lastError = '';
+        if (Date.now() - c.checked >= META_FRESH) {
+          c.checked = Date.now(); // กันเรียกซ้ำรัวๆ ระหว่างรอตรวจ
+          read().catch(() => { if (arrCache.get(key) === c) arrCache.delete(key); });
+        }
+        return c.json;
+      }
+      return safe(async () => (await read()).json, '[]');
+    }
 
     // --- read/write ---
     readText(a) { return safe(async () => (await getFile(a.PATH)).text()); }
@@ -1928,7 +1966,7 @@
         const fh = await fileHandle(a.PATH, true);
         await writeTo(fh, (w) => w.write(String(a.TEXT)));
         metaCache.delete(keyOf(a.PATH)); infoCache.delete(keyOf(a.PATH)); imgCache.delete(keyOf(a.PATH)); dropPre(keyOf(a.PATH));
-        listCache.clear();
+        listCache.clear(); arrCache.clear();
       });
     }
     appendText(a) {
@@ -1937,7 +1975,7 @@
         const size = (await fh.getFile()).size;
         await writeTo(fh, async (w) => { await w.seek(size); await w.write(String(a.TEXT)); }, { keepExistingData: true });
         metaCache.delete(keyOf(a.PATH)); infoCache.delete(keyOf(a.PATH)); imgCache.delete(keyOf(a.PATH)); dropPre(keyOf(a.PATH));
-        listCache.clear();
+        listCache.clear(); arrCache.clear();
       });
     }
 
