@@ -365,6 +365,31 @@
     return e;
   };
 
+  // --- เส้นทางเร็วสำหรับบล็อก metadata ที่ถูกเรียกถี่ทุกเฟรม ---
+  // มีในแคชแล้ว → คืนค่าแบบ sync ทันที (ไม่ต้องรอข้ามเฟรม) แล้วค่อยตรวจไฟล์ซ้ำเบื้องหลัง
+  const META_FRESH = 3000;
+  const metaBusy = new Map();   // key → promise ของการอ่านที่กำลังทำอยู่ (เรียกซ้ำในเฟรมเดียวกันใช้ร่วมกัน)
+  const infoCache = new Map();  // key → { json, checked } ข้อมูลไฟล์พื้นฐาน
+  const loadMeta = (path) => {
+    const key = keyOf(path);
+    let p = metaBusy.get(key);
+    if (!p) {
+      p = getMeta(path);
+      metaBusy.set(key, p);
+      const clr = () => { if (metaBusy.get(key) === p) metaBusy.delete(key); };
+      p.then(clr, clr);
+    }
+    return p;
+  };
+  const peekMeta = (path) => {
+    const key = keyOf(path), c = metaCache.get(key);
+    if (!c) return null;
+    if (Date.now() - c.checked >= META_FRESH) {
+      loadMeta(path).catch(() => { if (metaCache.get(key) === c) metaCache.delete(key); }); // ไฟล์หาย/อ่านไม่ได้ → ให้รอบหน้าไปทางช้างานแล้วแจ้งข้อผิดพลาด
+    }
+    return c;
+  };
+
   // ---------- โหลดล่วงหน้า (สูงสุด 3 ไฟล์) + แคชภาพ ----------
   const MAX_PRE = 3, MAX_IMG = 3, IMG_TTL = 3000;
   const pre = new Map();          // key → { kind: 'image' | 'media', size, mtime, canvas?, el? }
@@ -455,6 +480,7 @@
     const hit = (k) => k === key || k.startsWith(key + '/');
     for (const k of [...dirCache.keys()]) if (hit(k)) dirCache.delete(k);
     for (const k of [...metaCache.keys()]) if (hit(k)) metaCache.delete(k);
+    for (const k of [...infoCache.keys()]) if (hit(k)) infoCache.delete(k);
     for (const k of [...imgCache.keys()]) if (hit(k)) imgCache.delete(k);
     for (const k of [...pre.keys()]) if (hit(k)) dropPre(k);
     for (const [k, c] of [...urlCache]) if (hit(k)) { dropURL(c.url); urlCache.delete(k); }
@@ -462,7 +488,7 @@
   };
   // เปลี่ยนโฟลเดอร์หลัก → cache เก่าใช้ไม่ได้ (path เดียวกันอาจเป็นคนละไฟล์)
   const onRootChanged = () => {
-    dirCache.clear(); listCache.clear(); metaCache.clear(); imgCache.clear();
+    dirCache.clear(); listCache.clear(); metaCache.clear(); infoCache.clear(); imgCache.clear();
     for (const k of [...pre.keys()]) dropPre(k);
     for (const c of urlCache.values()) dropURL(c.url);
     urlCache.clear();
@@ -1901,7 +1927,7 @@
       return safe(async () => {
         const fh = await fileHandle(a.PATH, true);
         await writeTo(fh, (w) => w.write(String(a.TEXT)));
-        metaCache.delete(keyOf(a.PATH)); imgCache.delete(keyOf(a.PATH)); dropPre(keyOf(a.PATH));
+        metaCache.delete(keyOf(a.PATH)); infoCache.delete(keyOf(a.PATH)); imgCache.delete(keyOf(a.PATH)); dropPre(keyOf(a.PATH));
         listCache.clear();
       });
     }
@@ -1910,46 +1936,70 @@
         const fh = await fileHandle(a.PATH, true);
         const size = (await fh.getFile()).size;
         await writeTo(fh, async (w) => { await w.seek(size); await w.write(String(a.TEXT)); }, { keepExistingData: true });
-        metaCache.delete(keyOf(a.PATH)); imgCache.delete(keyOf(a.PATH)); dropPre(keyOf(a.PATH));
+        metaCache.delete(keyOf(a.PATH)); infoCache.delete(keyOf(a.PATH)); imgCache.delete(keyOf(a.PATH)); dropPre(keyOf(a.PATH));
         listCache.clear();
       });
     }
 
     // --- metadata ---
     fileInfo(a) {
-      return safe(async () => {
+      const key = keyOf(a.PATH), c = infoCache.get(key);
+      const read = async () => {
         const f = await getFile(a.PATH);
-        return JSON.stringify({ name: f.name, size: f.size, type: f.type, lastModified: f.lastModified });
-      });
+        const e = { json: JSON.stringify({ name: f.name, size: f.size, type: f.type, lastModified: f.lastModified }), checked: Date.now() };
+        infoCache.set(key, e);
+        if (infoCache.size > MAX_META) infoCache.delete(infoCache.keys().next().value);
+        return e;
+      };
+      if (c) {
+        lastError = '';
+        if (Date.now() - c.checked >= META_FRESH) {
+          c.checked = Date.now(); // กันเรียกซ้ำรัวๆ ระหว่างรอตรวจ
+          read().catch(() => { if (infoCache.get(key) === c) infoCache.delete(key); });
+        }
+        return c.json;
+      }
+      return safe(async () => (await read()).json);
     }
     audioTags(a) {
+      const m = peekMeta(a.PATH);
+      if (m) { lastError = ''; return m.tagsJSON || (m.tagsJSON = JSON.stringify({ ...m.tags, hasCover: !!m.cover })); }
       return safe(async () => {
-        const m = await getMeta(a.PATH);
-        return JSON.stringify({ ...m.tags, hasCover: !!m.cover });
+        const e = await loadMeta(a.PATH);
+        return e.tagsJSON || (e.tagsJSON = JSON.stringify({ ...e.tags, hasCover: !!e.cover }));
       });
     }
     audioTag(a) {
-      return safe(async () => {
-        const m = await getMeta(a.PATH);
-        return m.tags[Scratch.Cast.toString(a.TAG)] || '';
-      });
+      const tag = Scratch.Cast.toString(a.TAG);
+      const m = peekMeta(a.PATH);
+      if (m) { lastError = ''; return m.tags[tag] || ''; }
+      return safe(async () => (await loadMeta(a.PATH)).tags[tag] || '');
     }
     coverURI(a) {
+      const m = peekMeta(a.PATH);
+      if (m && (!m.cover || m.coverURI)) { lastError = ''; return m.cover ? m.coverURI : ''; }
       return safe(async () => {
-        const m = await getMeta(a.PATH);
-        if (!m.cover) return '';
-        if (!m.coverURI) m.coverURI = await toDataURI(m.cover);
-        return m.coverURI;
+        const e = await loadMeta(a.PATH);
+        if (!e.cover) return '';
+        if (!e.coverURI) {
+          if (!e.coverP) { e.coverP = toDataURI(e.cover); e.coverP.then((u) => { e.coverURI = u; }, () => { e.coverP = null; }); }
+          await e.coverP;
+        }
+        return e.coverURI;
       });
     }
     mediaInfo(a) {
+      const m = peekMeta(a.PATH);
+      if (m && m.mediaJSON) { lastError = ''; return m.mediaJSON; }
       return safe(async () => {
-        const m = await getMeta(a.PATH);
-        if (!m.mediaP) {
-          m.mediaP = fileURL(a.PATH).then(probeMedia);
-          m.mediaP.catch(() => { m.mediaP = null; });
+        const e = await loadMeta(a.PATH);
+        if (e.mediaJSON) return e.mediaJSON;
+        if (!e.mediaP) {
+          e.mediaP = fileURL(a.PATH).then(probeMedia);
+          e.mediaP.catch(() => { e.mediaP = null; });
         }
-        return JSON.stringify(await m.mediaP);
+        e.mediaJSON = JSON.stringify(await e.mediaP);
+        return e.mediaJSON;
       });
     }
 
