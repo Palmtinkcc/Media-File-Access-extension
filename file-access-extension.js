@@ -391,7 +391,7 @@
     return c;
   };
 
-  // รายการโฟลเดอร์แบบ array ซ้อน array: [ชื่อไฟล์, ชื่อเพลง, ศิลปิน, อัลบั้ม, BPM, ปี, แทร็ก, แนวเพลง]
+  // รายการโฟลเดอร์แบบ array ซ้อน array: [ชื่อ(ไม่มีนามสกุล), นามสกุล, ชื่อเพลง, ศิลปิน, อัลบั้ม, BPM, ปี, แทร็ก, แนวเพลง]
   const buildRows = async (parts) => {
     const items = JSON.parse(await listDir(parts));
     const base = parts.join('/');
@@ -403,7 +403,9 @@
         if (it.kind === 'file') {
           try { Object.assign(t, (await loadMeta((base ? base + '/' : '') + it.name)).tags); } catch (e) { /* อ่านแท็กไม่ได้ → เว้นว่าง */ }
         }
-        rows[i] = [it.name, t.title || '', t.artist || '', t.album || '', t.bpm || '', t.year || '', t.track || '', t.genre || ''];
+        const dot = it.kind === 'file' ? it.name.lastIndexOf('.') : -1; // โฟลเดอร์/ไฟล์ไม่มีนามสกุล/ไฟล์ขึ้นต้นด้วยจุด → ไม่แยก
+        const stem = dot > 0 ? it.name.slice(0, dot) : it.name, ext = dot > 0 ? it.name.slice(dot + 1) : '';
+        rows[i] = [stem, ext, t.title || '', t.artist || '', t.album || '', t.bpm || '', t.year || '', t.track || '', t.genre || ''];
       }
     };
     await Promise.all(Array.from({ length: Math.min(6, items.length) }, worker)); // อ่านพร้อมกันไม่เกิน 6 ไฟล์
